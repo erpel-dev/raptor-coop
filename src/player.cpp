@@ -120,6 +120,14 @@ RAP_StorePlayerGlobalsTo(
 }
 
 int
+RAP_PlayerIsLiving(
+    int idx
+)
+{
+    return idx >= 0 && idx < num_players && players[idx].alive && players[idx].energy > 0;
+}
+
+int
 RAP_LivingPlayerCount(
     void
 )
@@ -300,7 +308,8 @@ void RAP_FlyPlayersOffscreen(void)
         Player *pl = &players[i];
         if (!pl->alive || pl->energy <= 0 || !pl->draw)
             continue;
-        int target_x = 160;
+        // pl->x is the ship's left edge; aim for the same formation as at spawn.
+        int target_x = PLAYERINITX;
         if (living > 1)
             target_x += i == 0 ? -40 : 40;
         if (pl->x < target_x - 8)

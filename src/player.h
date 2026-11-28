@@ -30,6 +30,7 @@ void RAP_InitPlayers(int count);
 void RAP_SyncPlayerGlobalsFrom(int idx);
 void RAP_StorePlayerGlobalsTo(int idx);
 int RAP_LivingPlayerCount(void);
+int RAP_PlayerIsLiving(int idx);
 int RAP_NearestPlayerTo(int x, int y);
 int RAP_FirstLivingPlayer(void);
 Player *RAP_PlayerAt(int idx);

@@ -614,9 +614,11 @@ RAP_DisplayStats(
                 {
                     damage--;
                     
-                    if ((haptic) && (control == 2))
+                    for (int pi = 0; pi < num_players; pi++)
                     {
-                        IPT_CalJoyRumbleHigh();                                                                   
+                        if (players[pi].alive && players[pi].energy > 0
+                            && players[pi].energy <= SHIELD_LOW)
+                            IPT_RumblePlayer(pi, RUMBLE_HIGH);
                     }
                 }
             }
@@ -841,7 +843,8 @@ Do_Game(
 
     {
         int np = 1;
-        if (coop_enabled && demo_mode != DEMO_PLAYBACK && demo_flag != DEMO_RECORD)
+        // Co-op takes priority over recording; recording is disabled below.
+        if (coop_enabled && demo_mode != DEMO_PLAYBACK)
             np = 2;
         RAP_InitPlayers(np);
     }

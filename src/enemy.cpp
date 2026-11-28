@@ -670,6 +670,41 @@ SPRITE_SHIP
 }
 
 /***************************************************************************
+ENEMY_RamPlayers() - Air enemy collides with every living ship it overlaps
+ ***************************************************************************/
+void
+ENEMY_RamPlayers(
+    SPRITE_SHIP *sprite
+)
+{
+    int pi, x, y, suben;
+
+    for (pi = 0; pi < num_players; pi++)
+    {
+        Player *pl = &players[pi];
+        if (!pl->alive || pl->energy <= 0)
+            continue;
+        if (pl->cx <= sprite->x || pl->cx >= sprite->x2)
+            continue;
+        if (pl->cy <= sprite->y || pl->cy >= sprite->y2)
+            continue;
+
+        IPT_RumblePlayer(pi, RUMBLE_MEDIUM);
+        sprite->hits -= (PLAYERWIDTH / 2);
+        if (sprite->width > sprite->height)
+            suben = sprite->width;
+        else
+            suben = sprite->height;
+
+        OBJS_SubEnergyPlr(pi, suben >> 2);
+        x = pl->cx + (wrand() % 8) - 4;
+        y = pl->cy + (wrand() % 8) - 4;
+        ANIMS_StartAnim(A_SMALL_AIR_EXPLO, x, y);
+        SND_Patch(FX_CRASH, 127);
+    }
+}
+
+/***************************************************************************
 ENEMY_Think() - Does all thinking for enemy ships ( ground/air )
  ***************************************************************************/
 void ENEMY_Think(
@@ -679,7 +714,7 @@ void ENEMY_Think(
     CSPRITE *old_enemy;
     SPRITE_SHIP *sprite;
     SPRITE *curlib;
-    int speed, loop, x, y, suben, area;
+    int speed, loop, x, y, area;
     
     if (boss_sound)
     {
@@ -1029,37 +1064,7 @@ void ENEMY_Think(
         }
         
         if (!sprite->groundflag)
-        {
-            int pi;
-            for (pi = 0; pi < num_players; pi++)
-            {
-                Player *pl = &players[pi];
-                if (!pl->alive || pl->energy <= 0)
-                    continue;
-                if (pl->cx > sprite->x && pl->cx < sprite->x2)
-                {
-                    if (pl->cy > sprite->y && pl->cy < sprite->y2)
-                    {
-                        if ((haptic) && (control == 2))
-                        {
-                            IPT_CalJoyRumbleMedium();
-                        }
-                        sprite->hits -= (PLAYERWIDTH / 2);
-                        if (sprite->width > sprite->height)
-                            suben = sprite->width;
-                        else
-                            suben = sprite->height;
-
-                        OBJS_SubEnergyPlr(pi, suben >> 2);
-                        x = pl->cx + (wrand() % 8) - 4;
-                        y = pl->cy + (wrand() % 8) - 4;
-                        ANIMS_StartAnim(A_SMALL_AIR_EXPLO, x, y);
-                        SND_Patch(FX_CRASH, 127);
-                        break;
-                    }
-                }
-            }
-        }
+            ENEMY_RamPlayers(sprite);
         
         if (sprite->hits <= 0)
         {

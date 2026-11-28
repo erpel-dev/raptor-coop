@@ -137,5 +137,6 @@ int ENEMY_DamageGround(int x, int y, int damage);
 int ENEMY_DamageAir(int x, int y, int damage);
 int ENEMY_GetBaseDamage(void);
 void ENEMY_Think(void);
+void ENEMY_RamPlayers(SPRITE_SHIP *sprite);
 void ENEMY_DisplayGround(void);
 void ENEMY_DisplaySky(void);

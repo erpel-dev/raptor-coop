@@ -114,6 +114,9 @@ P1 movement and mega-bomb bindings follow the keyboard configuration. In co-op,
 P1 fire and weapon cycling use the right-side keys above. P2's keyboard bindings
 are fixed. With keyboard or mouse selected for P1, the first gamepad controls P2;
 with gamepad selected for P1, P2 uses the second gamepad, falling back to WASD.
+Because Enter and Alt are game keys, Alt+Enter does not toggle fullscreen during a
+co-op mission; use it from the menus or while paused. With rumble enabled, only the
+controller of the ship that was hit rumbles.
 
 Weapons, ammunition, selected special weapon and score are shared. Either player
 can cycle the weapon; simultaneous presses change it once. Normal shield energy and health pickups

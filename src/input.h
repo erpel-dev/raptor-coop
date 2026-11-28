@@ -30,3 +30,14 @@ void IPT_MovePlayerPlr(int pidx);
 void IPT_SampleButtonsPlr(int pidx);
 void IPT_End(void);
 void IPT_Init(void);
+int IPT_BlocksFullScreenShortcut(void);
+int IPT_PlayerPadSlot(int pidx);
+
+typedef enum
+{
+	RUMBLE_LOW,
+	RUMBLE_MEDIUM,
+	RUMBLE_HIGH
+} IPT_RUMBLE;
+
+void IPT_RumblePlayer(int pidx, IPT_RUMBLE level);

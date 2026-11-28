@@ -49,6 +49,7 @@ void IPT_CloJoy(int closeall);
 void IPT_CalJoyRumbleLow(void);
 void IPT_CalJoyRumbleMedium(void);
 void IPT_CalJoyRumbleHigh(void);
+void IPT_RumblePad(int slot, int level);
 
 int JOY_IsKey(int button);
 void JOY_Wait(int index, int button);
