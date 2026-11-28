@@ -39,6 +39,14 @@ int g_addx, g_addy;
 int ipt_start;
 int control_pause;
 
+/* On international layouts Windows reports AltGr (P1's Right Alt) as Left Ctrl
+ * + Right Alt, and SDL 2.28 passes the extra Left Ctrl through. */
+#ifdef _WIN32
+int ipt_altgr_adds_lctrl = 1;
+#else
+int ipt_altgr_adds_lctrl = 0;
+#endif
+
 /*------------------------------------------------------------------------
    IPT_GetButtons () - Reads in Joystick and Keyboard game buttons
   ------------------------------------------------------------------------*/
@@ -589,7 +597,8 @@ IPT_GetP2KeyBoard(
     else if (g_addy)
         g_addy /= 2;
 
-    if (KBD_Key(SC_CTRL))
+    // Ignore a Left Ctrl that may only be Windows' AltGr shadow of P1's Right Alt.
+    if (KBD_Key(SC_CTRL) && !(ipt_altgr_adds_lctrl && KBD_Key(SC_RIGHT_ALT)))
         buttons[0] = 1;
     if (KBD_Key(SC_ALT))
         buttons[1] = 1;

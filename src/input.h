@@ -19,6 +19,7 @@ extern int control;
 extern int haptic;
 extern int joy_ipt_MenuNew;
 extern int g_addx, g_addy;
+extern int ipt_altgr_adds_lctrl;
 
 void IPT_LoadPrefs(void);
 void IPT_GetButtons(void);

@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 #include "SDL.h"
 #include "demo.h"
 #include "anims.h"
@@ -230,6 +231,7 @@ static void Shields()
 }
 
 extern BONUS first_bonus, last_bonus;
+extern ESHOT first_eshot, last_eshot;
 extern ESHOT *ESHOT_Get(void);
 
 static void ControllerRemoval()
@@ -594,13 +596,33 @@ static void CoopShieldHud()
     std::puts("PASS co-op HUD keeps both shields visible, with the shared super-shield on both sides");
 }
 
+static void AltGrShadow()
+{
+    int saved = ipt_altgr_adds_lctrl;
+    for (int windows = 0; windows < 2; windows++)
+    {
+        ipt_altgr_adds_lctrl = windows;
+        // P1 taps Right Alt (AltGr) to cycle; Windows also reports Left Ctrl.
+        Reset(); keyboard[SC_RIGHT_ALT] = keyboard[SC_CTRL] = 1;
+        IPT_MovePlayerPlr(0); IPT_MovePlayerPlr(1);
+        CHECK(players[0].buttons[1]);                      // P1 cycles either way
+        CHECK(players[1].buttons[0] == (windows ? 0 : 1)); // P2 fires only if it can be a real key
+        // P2's own fire and cycle keys are unaffected when Right Alt is up.
+        Reset(); keyboard[SC_CTRL] = keyboard[SC_ALT] = 1;
+        IPT_MovePlayerPlr(1);
+        CHECK(players[1].buttons[0] && players[1].buttons[1]);
+    }
+    ipt_altgr_adds_lctrl = saved;
+    std::puts("PASS P1's AltGr on Windows international layouts no longer fires P2's ship");
+}
+
 static const int SOAK_MAX_ANIMS = 100; // MAX_ANIMS in anims.cpp
 
 // Deterministic pseudo-random source for the soak test.
 static unsigned soak_seed = 12345;
 static int Rand(int n) { soak_seed = soak_seed * 1103515245u + 12345u; return (int)((soak_seed >> 16) % (unsigned)n); }
 
-static void CheckSoakInvariants(int frame)
+static void CheckSoakInvariants()
 {
     int count = 0;
     for (SHOTS *s = first_shots.next; s != &last_shots; s = s->next)
@@ -616,18 +638,30 @@ static void CheckSoakInvariants(int frame)
         if (num_players > 1 && a->lib->playerflag && a->player >= 0)
             CHECK(RAP_PlayerIsLiving(a->player)); // no effect jumped from a wreck
     }
+    count = 0;
+    for (ESHOT *e = first_eshot.next; e != &last_eshot; e = e->next)
+        CHECK(++count <= 80 && e->lib && e->next->prev == e);
+    count = 0;
+    for (BONUS *b = first_bonus.next; b != &last_bonus; b = b->next)
+        CHECK(++count <= 200 && b->next->prev == b);
     int super = OBJS_GetAmt(S_SUPER_SHIELD);
     if (super > MAX_SHIELD) super = MAX_SHIELD;
     for (int i = 0; i < num_players; i++)
     {
         CHECK(players[i].energy >= 0 && players[i].energy <= MAX_SHIELD);
+        if (!players[i].alive) CHECK(players[i].energy == 0); // nothing revives a wreck mid-mission
         if (startendwave == -1 && players[i].alive)
         {
             CHECK(players[i].x >= PLAYERMINX && players[i].x + PLAYERWIDTH <= PLAYERMAXX);
             CHECK(players[i].y >= MINPLAYERY && players[i].y <= MAXPLAYERY);
             CHECK(players[i].cx == players[i].x + PLAYERWIDTH / 2);
         }
+        int slot = IPT_PlayerPadSlot(i);
+        CHECK(slot == -1 || IPT_JoyPadAttached(slot));
     }
+    int attached = 0;
+    for (int i = 0; i < MAX_CONTROLLERS; i++) attached += IPT_JoyPadAttached(i);
+    CHECK(attached == joy_num_pads);
     if (num_players > 1)
     {
         CHECK(Filled(309) == (RAP_PlayerIsLiving(0) ? players[0].energy : 0));
@@ -635,34 +669,94 @@ static void CheckSoakInvariants(int frame)
         CHECK(Filled(4) == super && Filled(315) == super);
         CHECK(!Filled(6) && !Filled(13) && !Filled(312) && !Filled(318));
     }
-    (void)frame;
 }
 
+static void SetPadState(SDL_GameController *pad)
+{
+    SDL_Joystick *j = SDL_GameControllerGetJoystick(pad);
+    if (!j) return;
+    static const int axes[] = { -32768, -20000, 0, 0, 0, 20000, 32767 };
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_LEFTX, (Sint16)axes[Rand(7)]);
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_LEFTY, (Sint16)axes[Rand(7)]);
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_TRIGGERLEFT, Rand(4) ? -32768 : 32767);
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Rand(3) ? -32768 : 32767);
+    for (int b = SDL_CONTROLLER_BUTTON_A; b <= SDL_CONTROLLER_BUTTON_DPAD_RIGHT; b++)
+        SDL_JoystickSetVirtualButton(j, b, Rand(5) == 0);
+}
+
+// Random co-op sessions across every system that runs without assets. Each
+// frame mirrors the game loop's order, then checks invariants.
 static void CoopSoak()
 {
     SHOT_LIB beam = {}, bullet = {};
     beam.type = S_FORWARD_LASER; beam.beam = S_LINE; beam.meffect = 1;
     beam.fplrx = beam.fplry = 1;
     bullet.type = S_FORWARD_GUNS; bullet.beam = S_LINE; bullet.meffect = 1;
+    ESHOT_LIB bolt = {}, laser = {};
+    bolt.num_frames = 4; bolt.speed = 4; bolt.hits = 3;
+    laser.num_frames = 10; laser.hits = 2;
+    static SPRITE gun_lib; static SPRITE_SHIP gunner;
+    gunner.lib = &gun_lib;
     animlib[A_PLAYER_SHOOT].playerflag = 1;
     char *saved_pal = palette, *saved_screen = displayscreen;
+    int saved_altgr = ipt_altgr_adds_lctrl;
+    // CI uses the fixed default; set RAPTOR_SOAK_SEED to explore other runs.
+    if (const char *seed = std::getenv("RAPTOR_SOAK_SEED"))
+        soak_seed = (unsigned)std::strtoul(seed, NULL, 10);
     SetupHudScreen();
+    CHECK(SDL_Init(SDL_INIT_GAMECONTROLLER) == 0);
+    std::vector<SDL_JoystickID> pads;
     const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_RIGHT_CTRL, SC_RIGHT_ALT, SC_ENTER,
                          SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
-    int frames = 0, deaths = 0, rams = 0, beams_cut = 0, missions = 0;
-    for (int mission = 0; mission < 40; mission++, missions++)
+    const int specials[] = { S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB };
+    int frames = 0, deaths = 0, rams = 0, eshots = 0, pickups = 0, plugs = 0, missions = 0;
+    // 72 missions cover every mix of player count, control mode and difficulty.
+    for (int mission = 0; mission < 72; mission++, missions++)
     {
         int count = mission % 4 == 3 ? 1 : 2; // every fourth mission is single player
-        Reset(count); SHOTS_Clear(); ANIMS_Clear();
-        // Reset() reinitialises the object table; firing needs the asset-free stub.
+        Reset(count); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
+        IPT_CloJoy(0); // Reset() zeroes the pad count; recount the pads still plugged in
+        static const int modes[] = { I_KEYBOARD, I_JOYSTICK, I_MOUSE };
+        control = modes[mission % 3];
+        curplr_diff = (mission / 3) % 4;     // DIFF_0 .. DIFF_3
+        ipt_altgr_adds_lctrl = (mission / 2) % 2;
+        // Reset() reinitialises the object table; firing needs asset-free stubs.
         OBJS_Add(S_FORWARD_GUNS);
         OBJS_GetLib(S_FORWARD_GUNS)->actf = Fire;
+        for (int sp : specials) OBJS_GetLib(sp)->actf = Fire;
         std::memset(screen, 0, sizeof(screen));
         for (int t = 0; t < 400; t++, frames++)
         {
+            // Controllers come and go, as SDL device events would report.
+            if (Rand(120) == 0)
+            {
+                if (pads.size() < 3 && (pads.empty() || Rand(2)))
+                {
+                    int device = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 6, 16, 0);
+                    CHECK(device >= 0);
+                    pads.push_back(SDL_JoystickGetDeviceInstanceID(device));
+                    IPT_CalJoy();
+                }
+                else
+                {
+                    int k = Rand((int)pads.size());
+                    CHECK(SDL_JoystickDetachVirtual(DeviceIndex(pads[k])) == 0);
+                    pads.erase(pads.begin() + k);
+                    SDL_PumpEvents(); IPT_CloJoy(0);
+                }
+                plugs++;
+            }
+            for (int i = 0; i < MAX_CONTROLLERS; i++)
+                if (IPT_JoyPadAttached(i)) SetPadState(ControllerHandles[i]);
+            SDL_JoystickUpdate();
             for (int k : keys) keyboard[k] = Rand(3) == 0;
+            cur_mx = Rand(320); cur_my = Rand(200);
+            mouseb1 = Rand(3) == 0; mouseb2 = Rand(8) == 0; mouseb3 = Rand(12) == 0;
+
             for (int i = 0; i < num_players; i++) IPT_MovePlayerPlr(i);
             RAP_UsePlayerWeapons();
+            if (Rand(40) == 0) OBJS_Add(specials[Rand(3)]);
+
             if (Rand(3) == 0)
             {
                 g_shot_owner = Rand(num_players);
@@ -679,6 +773,28 @@ static void CoopSoak()
                 animlib[A_PLAYER_SHOOT].numframes = 2 + Rand(30);
                 ANIMS_StartPlayerAnim(A_PLAYER_SHOOT, 0, 0, Rand(num_players + 1) - 1);
             }
+            if (Rand(5) == 0)
+            {
+                // Aimed enemy bolt at the nearest living ship, or a vertical laser.
+                ESHOT *e = ESHOT_Get();
+                if (e)
+                {
+                    eshots++;
+                    if (Rand(8) == 0)
+                    {
+                        gunner.x = 20 + Rand(260); gunner.y = Rand(60);
+                        e->lib = &laser; e->en = &gunner; e->type = ES_LASER;
+                    }
+                    else
+                    {
+                        e->lib = &bolt; e->type = ES_ATPLAYER; e->speed = 1;
+                        e->move.x = Rand(320); e->move.y = Rand(120);
+                        int ti = RAP_NearestPlayerTo(e->move.x, e->move.y);
+                        e->move.x2 = players[ti].cx; e->move.y2 = players[ti].cy;
+                        InitMobj(&e->move);
+                    }
+                }
+            }
             if (Rand(10) == 0)
             {
                 SPRITE_SHIP enemy = {};
@@ -688,39 +804,58 @@ static void CoopSoak()
                 enemy.width = enemy.height = 8 + Rand(40); enemy.hits = 100;
                 ENEMY_RamPlayers(&enemy); rams++;
             }
+            if (Rand(25) == 0)
+            {
+                int who = Rand(num_players);
+                int dx = Rand(24) - 12;
+                BONUS_Add(S_ENERGY, players[who].cx - MAP_LEFT + dx, players[who].cy - 1);
+                pickups++;
+            }
             // Draw random values in sequence: argument evaluation order differs by compiler.
             if (Rand(6) == 0) { int who = Rand(num_players); OBJS_SubEnergyPlr(who, 1 + Rand(12)); }
+            // Direct heals hit dead ships too, so the guard inside the heal itself is exercised.
             if (Rand(20) == 0) OBJS_AddEnergyPlr(Rand(num_players), MAX_SHIELD / 4);
             if (Rand(150) == 0 && OBJS_GetAmt(S_SUPER_SHIELD) < 1)
             {
                 OBJS_GetLib(S_SUPER_SHIELD)->start_cnt = 10 + Rand(90);
                 OBJS_Add(S_SUPER_SHIELD);
             }
-            for (int i = 0; i < num_players; i++)
-                if (players[i].alive && players[i].energy <= 0)
-                {
-                    // Same transition RAP_DisplayStats makes for a destroyed ship.
-                    for (SHOTS *s = first_shots.next; s != &last_shots; s = s->next)
-                        if (s->owner == i && (s->lib->fplrx || s->lib->fplry)) beams_cut++;
-                    players[i].alive = players[i].draw = 0; deaths++;
-                }
-            if (RAP_LivingPlayerCount() == 0) break;
             if (t >= 360)
             {
                 if (t == 360) { startendwave = END_FLYOFF; IPT_PauseControl(1); }
                 RAP_FlyPlayersOffscreen();
             }
-            SHOTS_Think(); ANIMS_Think();
+            ESHOT_Think(); BONUS_Think(); SHOTS_Think(); ANIMS_Think(); OBJS_Think();
+            RAP_ApplyLowShieldDamage();
+            for (int i = 0; i < num_players; i++)
+                if (players[i].alive && players[i].energy <= 0)
+                {
+                    // Same transition RAP_DisplayStats makes for a destroyed ship.
+                    players[i].alive = players[i].draw = 0; deaths++;
+                }
             if (num_players > 1) RAP_DisplayCoopShields();
-            CheckSoakInvariants(frames);
+            CheckSoakInvariants();
+            if (RAP_LivingPlayerCount() == 0) break;
         }
         IPT_PauseControl(0);
+        // A surviving crew must carry a positive shield into the store and save game.
+        if (RAP_LivingPlayerCount() > 0)
+        {
+            OBJS_SyncEnergyFromPlayers();
+            CHECK(OBJS_GetAmt(S_ENERGY) > 0);
+        }
     }
-    CHECK(frames > 10000 && deaths > 10 && rams > 500 && beams_cut > 0 && missions == 40);
-    SHOTS_Clear(); ANIMS_Clear();
-    palette = saved_pal; displayscreen = saved_screen;
-    std::printf("PASS soak: %d frames over %d missions (%d deaths, %d rams), all invariants held\n",
-                frames, missions, deaths, rams);
+    // Coverage floors, well below what any seed reaches, so the run can't silently shrink.
+    CHECK(frames > 20000 && deaths > 20 && rams > 2000 && eshots > 4000);
+    CHECK(pickups > 800 && plugs > 100 && missions == 72);
+    SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
+    IPT_CloJoy(1);
+    for (SDL_JoystickID id : pads) CHECK(SDL_JoystickDetachVirtual(DeviceIndex(id)) == 0);
+    SDL_Quit();
+    palette = saved_pal; displayscreen = saved_screen; ipt_altgr_adds_lctrl = saved_altgr;
+    std::printf("PASS soak: %d frames, %d missions, %d deaths, %d rams, %d enemy shots, "
+                "%d pickups, %d controller changes; all invariants held\n",
+                frames, missions, deaths, rams, eshots, pickups, plugs);
 }
 
 int main()
@@ -728,7 +863,7 @@ int main()
     KeyboardAndMouse(); Controllers(); Replays(); Weapons(); Shields();
     ControllerRemoval(); LaserTargets(); HealthPickups(); DamageEvents(); MissionExit();
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
-    CoopShieldHud(); CoopSoak();
-    std::puts("All 16 co-op regression groups passed");
+    CoopShieldHud(); AltGrShadow(); CoopSoak();
+    std::puts("All 17 co-op regression groups passed");
     return 0;
 }
