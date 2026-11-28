@@ -369,7 +369,13 @@ ANIMS_Think(
         if (lib->playerflag)
         {
             int ti = cur->player;
-            if (ti < 0 || ti >= num_players || !players[ti].alive || players[ti].energy <= 0)
+            // In co-op, a destroyed ship's effect must not jump to the survivor.
+            if (num_players > 1 && ti >= 0 && !RAP_PlayerIsLiving(ti))
+            {
+                cur = ANIMS_Remove(cur);
+                continue;
+            }
+            if (ti < 0 || ti >= num_players)
                 ti = RAP_FirstLivingPlayer();
             cur->dx = players[ti].cx + cur->x;
             cur->dy = players[ti].cy + cur->y;

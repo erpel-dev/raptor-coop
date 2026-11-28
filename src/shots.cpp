@@ -1034,6 +1034,13 @@ SHOTS_Think(
     for (shot = first_shots.next; &last_shots != shot; shot = shot->next)
     {
         lib = shot->lib;
+
+        // In co-op, beams locked to a destroyed ship end with it.
+        if (num_players > 1 && (lib->fplrx || lib->fplry) && !RAP_PlayerIsLiving(shot->owner))
+        {
+            shot->move.done = 1;
+            goto shot_done;
+        }
         
         switch (lib->beam)
         {

@@ -475,15 +475,17 @@ RAP_PrintNum(
 /***************************************************************************
 RAP_DisplayShieldLevel() - 
  ***************************************************************************/
-void 
-RAP_DisplayShieldLevel(
-    int xpos, 
-    int level
+static void
+RAP_DisplayBar(
+    int xpos,
+    int width,
+    int level,
+    const char *ramp       // NULL = original shield colors
 )
 {
     char *outbuf;
     unsigned int curs, addx;
-    int loop;
+    int loop, color;
 
     outbuf = &displayscreen[ylookup[199] + xpos];
 
@@ -492,15 +494,78 @@ RAP_DisplayShieldLevel(
     
     for (loop = 0; loop < MAX_SHIELD; loop++)
     {
+        color = ramp ? (unsigned char)ramp[curs >> 16] : SHIELD_COLOR_TOP - (curs >> 16);
         if (loop < level)
-            memset(outbuf, 74 - (curs >> 16), 4);
+            memset(outbuf, color, width);
         else
-            memset(outbuf, 0, 4);
+            memset(outbuf, 0, width);
         
         curs += addx;
         
         outbuf -= 640;
     }
+}
+
+void 
+RAP_DisplayShieldLevel(
+    int xpos, 
+    int level
+)
+{
+    RAP_DisplayBar(xpos, 4, level, NULL);
+}
+
+/***************************************************************************
+RAP_InitSuperShieldRamp() - Blue ramp for the co-op super-shield bars, with
+the same brightness steps as the shield ramp, picked from the game palette.
+ ***************************************************************************/
+static char super_ramp[SHIELD_COLOR_RUN + 1];
+
+void
+RAP_InitSuperShieldRamp(
+    void
+)
+{
+    int loop, r, g, b, v;
+
+    for (loop = 0; loop <= SHIELD_COLOR_RUN; loop++)
+    {
+        GFX_GetRGB(palette, SHIELD_COLOR_TOP - loop, &r, &g, &b);
+        v = r > g ? r : g;
+        if (b > v)
+            v = b;
+        super_ramp[loop] = (char)GFX_Remap(palette, v / 4, (v * 5) / 8, v);
+    }
+}
+
+const char *
+RAP_SuperShieldRamp(
+    void
+)
+{
+    return super_ramp;
+}
+
+/***************************************************************************
+RAP_DisplayCoopShields() - Each side shows that player's own shield, with the
+shared super-shield as a thin outer bar on both sides (empty when inactive).
+ ***************************************************************************/
+void
+RAP_DisplayCoopShields(
+    void
+)
+{
+    int super = OBJS_GetAmt(S_SUPER_SHIELD);
+    int e0 = RAP_PlayerIsLiving(0) ? OBJS_GetEnergyPlr(0) : 0;
+    int e1 = RAP_PlayerIsLiving(1) ? OBJS_GetEnergyPlr(1) : 0;
+
+    if (super < 0)
+        super = 0;
+
+    RAP_DisplayBar(MAP_RIGHT + 4, 4, e0, NULL);            // P1: 308-311
+    RAP_DisplayBar(MAP_RIGHT + 10, 3, super, super_ramp);  // shared: 314-316
+    RAP_DisplayBar(MAP_LEFT - 8, 4, e1, NULL);             // P2: 8-11
+    RAP_DisplayBar(MAP_LEFT - 13, 3, super, super_ramp);   // shared: 3-5
 }
 
 /***************************************************************************
@@ -522,16 +587,8 @@ RAP_DisplayStats(
     super = OBJS_GetAmt(S_SUPER_SHIELD);
     if (num_players > 1)
     {
-        int e0 = OBJS_GetEnergyPlr(0);
-        int e1 = players[1].alive ? OBJS_GetEnergyPlr(1) : 0;
-        /* Right = P1 energy, Left = P2 energy (super shared overlay when present). */
-        RAP_DisplayShieldLevel(MAP_RIGHT + 4, e0);
-        if (super > 0)
-            RAP_DisplayShieldLevel(MAP_LEFT - 8, super);
-        else
-            RAP_DisplayShieldLevel(MAP_LEFT - 8, e1);
+        RAP_DisplayCoopShields();
         g_oldsuper = super;
-        shield = (e0 < e1) ? e0 : e1;
     }
     else
     {
@@ -614,9 +671,11 @@ RAP_DisplayStats(
                 {
                     damage--;
                     
-                    if ((haptic) && (control == 2))
+                    // Only the ships whose hit cost the weapon.
+                    for (int pi = 0; pi < num_players; pi++)
                     {
-                        IPT_CalJoyRumbleHigh();                                                                   
+                        if ((RAP_LowShieldHitMask() & (1 << pi)) && RAP_PlayerIsLiving(pi))
+                            IPT_RumblePlayer(pi, RUMBLE_HIGH);
                     }
                 }
             }
@@ -841,7 +900,8 @@ Do_Game(
 
     {
         int np = 1;
-        if (coop_enabled && demo_mode != DEMO_PLAYBACK && demo_flag != DEMO_RECORD)
+        // Co-op takes priority over recording; recording is disabled below.
+        if (coop_enabled && demo_mode != DEMO_PLAYBACK)
             np = 2;
         RAP_InitPlayers(np);
     }
@@ -869,6 +929,7 @@ Do_Game(
     g_oldsuper = -1;
     g_oldshield = -1;
     startendwave = -1;
+    RAP_InitSuperShieldRamp();
     
     if (demo_flag == DEMO_RECORD)
     {
@@ -931,7 +992,9 @@ Do_Game(
             }
             SWD_SetClearFlag(0);
             RAP_ClearSides();
+            IPT_SetPauseScreen(1);  // Alt+Enter works while the pause dialog is up
             WIN_Pause();
+            IPT_SetPauseScreen(0);
             g_oldsuper = -1;
             g_oldshield = -1;
             RAP_ClearSides();

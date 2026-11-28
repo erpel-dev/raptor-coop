@@ -225,6 +225,33 @@ IPT_CalJoyRumbleHigh(
 }
 
 /***************************************************************************
+IPT_RumblePad() - Rumble a single controller slot (0 = low .. 2 = high)
+ ***************************************************************************/
+#ifdef RAPTOR_TESTING
+int joy_rumble_count[MAX_CONTROLLERS];
+#endif
+
+void
+IPT_RumblePad(
+	int slot,
+	int level
+)
+{
+	static const Uint16 strength[3] = { 0x3fff, 0x7ffe, 0xbffd };
+
+	if (slot < 0 || slot >= MAX_CONTROLLERS || !ControllerHandles[slot])
+		return;
+	if (level < 0)
+		level = 0;
+	if (level > 2)
+		level = 2;
+#ifdef RAPTOR_TESTING
+	joy_rumble_count[slot]++;
+#endif
+	SDL_GameControllerRumble(ControllerHandles[slot], strength[level], strength[level], 1000);
+}
+
+/***************************************************************************
 JOY_Wait() - Waits for button to be released
  ***************************************************************************/
 void 
@@ -423,8 +450,9 @@ void IPT_ReadJoyPad(int pad, JoyPadState *out)
     out->YButton = SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_Y);
     for (int i = 0; i < 4; ++i)
         out->buttons[i] = SDL_GameControllerGetButton(controller, (SDL_GameControllerButton)j_lookup[i]);
-    out->StickX = IPT_ConvertAxisValue(SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTX), 4);
-    out->StickY = IPT_ConvertAxisValue(SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTY), 4);
+    // Same ranges as the original single-pad reader: full speed in both axes.
+    out->StickX = IPT_ConvertAxisValue(SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTX), 10);
+    out->StickY = IPT_ConvertAxisValue(SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTY), 8);
     out->TriggerLeft = IPT_ConvertAxisValue(SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT), 4);
     out->TriggerRight = IPT_ConvertAxisValue(SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT), 4);
 }

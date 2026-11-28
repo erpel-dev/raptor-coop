@@ -11,6 +11,7 @@
 #include "i_video.h"
 #include "joyapi.h"
 #include "player.h"
+#include "i_kbdlayout.h"
 
 #define MAX_ADDX 10
 #define MAX_ADDY 8
@@ -38,6 +39,27 @@ int g_addx, g_addy;
 
 int ipt_start;
 int control_pause;
+int ipt_pause_screen;   // P / Start pause dialog open (input stays started)
+
+/* On layouts with AltGr (German, French, ...) Windows reports Right Alt as Left
+ * Ctrl + Right Alt, and SDL 2.28 passes the extra Left Ctrl through. On layouts
+ * without AltGr (US) both keys are genuine. -1 = detect, 0/1 = forced (tests). */
+#ifdef _WIN32
+int ipt_altgr_adds_lctrl = -1;
+#else
+int ipt_altgr_adds_lctrl = 0;
+#endif
+
+
+static int
+IPT_AltGrAddsLeftCtrl(
+    void
+)
+{
+    if (ipt_altgr_adds_lctrl >= 0)
+        return ipt_altgr_adds_lctrl;
+    return I_LayoutHasAltGr();
+}
 
 /*------------------------------------------------------------------------
    IPT_GetButtons () - Reads in Joystick and Keyboard game buttons
@@ -336,6 +358,68 @@ IPT_MouseGrab(
 }
 
 /***************************************************************************
+IPT_BlocksFullScreenShortcut() - In co-op, Enter fires for P1 and either Alt
+cycles the special weapon, so Alt+Enter must not toggle fullscreen mid-mission.
+ ***************************************************************************/
+int
+IPT_BlocksFullScreenShortcut(
+    void
+)
+{
+    return ipt_start && !ipt_pause_screen && num_players > 1;
+}
+
+void
+IPT_SetPauseScreen(
+    int open
+)
+{
+    ipt_pause_screen = open;
+}
+
+/***************************************************************************
+IPT_PlayerPadSlot() - Controller slot that drives a player, or -1 if none
+ ***************************************************************************/
+int
+IPT_PlayerPadSlot(
+    int pidx
+)
+{
+    int slot = -1;
+
+    if (pidx == 0)
+    {
+        if (control == I_JOYSTICK)
+            slot = 0;
+        else if (control == I_KEYBOARD && num_players == 1)
+            slot = 0;  // single-player keyboard mode also reads the first pad
+    }
+    else if (pidx == 1 && num_players > 1)
+        slot = (control == I_JOYSTICK) ? 1 : 0;
+
+    return IPT_JoyPadAttached(slot) ? slot : -1;
+}
+
+/***************************************************************************
+IPT_RumblePlayer() - Rumble only the controller of the player who was hit
+ ***************************************************************************/
+void
+IPT_RumblePlayer(
+    int pidx,
+    IPT_RUMBLE level
+)
+{
+    if (!haptic)
+        return;
+
+    // Single player keeps the original rule: rumble only in gamepad mode.
+    if (num_players == 1 && control != I_JOYSTICK)
+        return;
+
+    IPT_RumblePad(IPT_PlayerPadSlot(pidx), level);
+}
+
+/***************************************************************************
 IPT_Init () - Initializes INPUT system
  ***************************************************************************/
 void 
@@ -467,12 +551,8 @@ IPT_ApplyJoyPadMove(
 
     if (sx != 0)
     {
-        if (sx > 0)
-            sx *= 2;
         if (sx > MAX_ADDX)
             sx = MAX_ADDX;
-        if (sx < 0)
-            sx *= 2;
         if (sx < -MAX_ADDX)
             sx = -MAX_ADDX;
         g_addx = sx;
@@ -480,12 +560,8 @@ IPT_ApplyJoyPadMove(
 
     if (sy != 0)
     {
-        if (sy > 0)
-            sy *= 2;
         if (sy > MAX_ADDY)
             sy = MAX_ADDY;
-        if (sy < 0)
-            sy *= 2;
         if (sy < -MAX_ADDY)
             sy = -MAX_ADDY;
         g_addy = sy;
@@ -543,7 +619,8 @@ IPT_GetP2KeyBoard(
     else if (g_addy)
         g_addy /= 2;
 
-    if (KBD_Key(SC_CTRL))
+    // Ignore a Left Ctrl that may only be Windows' AltGr shadow of P1's Right Alt.
+    if (KBD_Key(SC_CTRL) && !(KBD_Key(SC_RIGHT_ALT) && IPT_AltGrAddsLeftCtrl()))
         buttons[0] = 1;
     if (KBD_Key(SC_ALT))
         buttons[1] = 1;

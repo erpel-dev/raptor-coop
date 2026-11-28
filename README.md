@@ -114,6 +114,11 @@ P1 movement and mega-bomb bindings follow the keyboard configuration. In co-op,
 P1 fire and weapon cycling use the right-side keys above. P2's keyboard bindings
 are fixed. With keyboard or mouse selected for P1, the first gamepad controls P2;
 with gamepad selected for P1, P2 uses the second gamepad, falling back to WASD.
+Because Enter and Alt are game keys, Alt+Enter does not toggle fullscreen during a
+co-op mission; use it from the menus or while paused. With rumble enabled, only the
+controller of the ship that was hit rumbles.
+On Windows with an international layout, Right Alt is AltGr, which Windows also
+reports as Left Ctrl; P2's Left Ctrl fire is therefore ignored while Right Alt is held.
 
 Weapons, ammunition, selected special weapon and score are shared. Either player
 can cycle the weapon; simultaneous presses change it once. Normal shield energy and health pickups
@@ -123,8 +128,8 @@ can use it. Idle shield regeneration heals
 each living ship on difficulties that support it. A destroyed ship sits out the
 rest of the mission. All surviving ships fly out together at mission end; the next
 mission restores both ships using the surviving
-ship's shield level. The right shield bar shows P1; the left shows P2, or the shared
-super-shield while it is active.
+ship's shield level. The right shield bar shows P1 and the left shows P2. While the
+shared super-shield is active, it appears as a thinner blue bar on the outside of both.
 
 ## Build
 The project supports the compilers msvc, gcc and clang.  

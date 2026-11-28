@@ -1,10 +1,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <vector>
 #include "SDL.h"
 #include "demo.h"
 #include "anims.h"
 #include "bonus.h"
+#include "enemy.h"
 #include "eshot.h"
 #include "entypes.h"
 #include "input.h"
@@ -15,10 +18,13 @@
 #include "player.h"
 #include "ptrapi.h"
 #include "shots.h"
+#include "gfxapi.h"
+#include "rap.h"
 
 extern int control_pause, k_Up, k_Down, k_Left, k_Right;
 extern int k_Fire, k_FireSp, k_ChangeSp, k_Mega, m_lookup[3];
 extern int cur_play, max_play, think_cnt, objuse_flag, fx_volume;
+extern int ipt_start, joy_rumble_count[MAX_CONTROLLERS];
 extern RECORD playback[MAX_DEMO + 1];
 extern SDL_GameController* ControllerHandles[MAX_CONTROLLERS];
 
@@ -64,6 +70,8 @@ static void Reset(int count = 2)
     for (int i = 0; i < 3; i++) m_lookup[i] = i;
     for (int i = 0; i < 4; i++) j_lookup[i] = i;
     mouseb1 = mouseb2 = mouseb3 = touchmode = 0;
+    ipt_start = 0; haptic = 1; IPT_SetPauseScreen(0);
+    std::memset(joy_rumble_count, 0, sizeof(joy_rumble_count));
 }
 
 static void KeyboardAndMouse()
@@ -223,6 +231,7 @@ static void Shields()
 }
 
 extern BONUS first_bonus, last_bonus;
+extern ESHOT first_eshot, last_eshot;
 extern ESHOT *ESHOT_Get(void);
 
 static void ControllerRemoval()
@@ -359,7 +368,16 @@ static void DamageEvents()
     Reset(); players[0].energy = players[1].energy = 5;
     OBJS_SubEnergyPlr(1, 1);
     CHECK(RAP_ApplyLowShieldDamage() == 0); // no destructible weapon, no false damage message
-    std::puts("PASS per-player low-shield hits, one shared loss per frame, event reset and shield absorption");
+    // The weapon-loss feedback goes only to the ship(s) whose hit caused it.
+    for (int hit = 1; hit <= 3; hit++)
+    {
+        Reset(); players[0].energy = players[1].energy = 5;
+        OBJS_Add(S_MINI_GUN); OBJS_Add(S_DUMB_MISSLE);
+        if (hit & 1) OBJS_SubEnergyPlr(0, 1);
+        if (hit & 2) OBJS_SubEnergyPlr(1, 1);
+        CHECK(RAP_ApplyLowShieldDamage() == 1 && RAP_LowShieldHitMask() == hit);
+    }
+    std::puts("PASS per-player low-shield hits, one shared loss per frame, hit-ship feedback, event reset and shield absorption");
 }
 
 static void MissionExit()
@@ -371,6 +389,9 @@ static void MissionExit()
     for (int i = 0; i < END_FLYOFF; i++) RAP_FlyPlayersOffscreen();
     CHECK(players[0].y < -PLAYERHEIGHT && players[1].y < -PLAYERHEIGHT);
     CHECK(players[0].y == players[1].y && players[0].x < players[1].x);
+    // Same columns as the spawn formation, centred on the screen.
+    CHECK(players[0].x >= PLAYERINITX - 48 && players[0].x <= PLAYERINITX - 32);
+    CHECK(players[1].x >= PLAYERINITX + 32 && players[1].x <= PLAYERINITX + 48);
     CHECK(players[0].energy == 100 && players[1].energy == 100);
     CHECK(players[1].cx == players[1].x + PLAYERWIDTH/2);
     for (int survivor = 0; survivor < 2; survivor++)
@@ -378,7 +399,7 @@ static void MissionExit()
         Reset(); players[1-survivor].alive = 0; players[1-survivor].energy = 0;
         for (int i = 0; i < END_FLYOFF; i++) RAP_FlyPlayersOffscreen();
         CHECK(players[survivor].y < -PLAYERHEIGHT && players[1-survivor].y == 120);
-        CHECK(players[survivor].x >= 152 && players[survivor].x <= 168);
+        CHECK(players[survivor].x >= PLAYERINITX - 8 && players[survivor].x <= PLAYERINITX + 8);
     }
     Reset(1);
     for (int i = 0; i < END_FLYOFF; i++) RAP_FlyPlayersOffscreen();
@@ -386,10 +407,481 @@ static void MissionExit()
     std::puts("PASS two-ship formation exit, either single survivor, 1P exit and paused input");
 }
 
+static void FullScreenShortcut()
+{
+    Reset();
+    CHECK(!IPT_BlocksFullScreenShortcut()); // menus: Alt+Enter still works
+    ipt_start = 1;
+    CHECK(IPT_BlocksFullScreenShortcut());  // co-op mission: Enter fires, Alt cycles
+    // The P / Start pause dialog keeps input started but must allow the shortcut.
+    IPT_SetPauseScreen(1); CHECK(!IPT_BlocksFullScreenShortcut());
+    IPT_SetPauseScreen(0); CHECK(IPT_BlocksFullScreenShortcut());
+    Reset(1); ipt_start = 1;
+    CHECK(!IPT_BlocksFullScreenShortcut()); // 1P mission keeps the shortcut
+    std::puts("PASS Alt+Enter is reserved for P1 fire / weapon cycling only during co-op play, not on pause");
+}
+
+static void PadSpeedAndRumble()
+{
+    Reset(); CHECK(SDL_Init(SDL_INIT_GAMECONTROLLER) == 0);
+    SDL_JoystickID instance[2];
+    for (int i = 0; i < 2; i++)
+        CHECK(SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 6, 16, 0) >= 0);
+    IPT_CalJoy(); CHECK(joy_num_pads == 2);
+    SDL_Joystick *pad[2];
+    for (int i = 0; i < 2; i++)
+    {
+        pad[i] = SDL_GameControllerGetJoystick(ControllerHandles[i]); CHECK(pad[i]);
+        instance[i] = SDL_JoystickInstanceID(pad[i]);
+        SDL_JoystickSetVirtualAxis(pad[i], SDL_CONTROLLER_AXIS_TRIGGERLEFT, -32768);
+        SDL_JoystickSetVirtualAxis(pad[i], SDL_CONTROLLER_AXIS_TRIGGERRIGHT, -32768);
+    }
+    // A fully deflected stick reaches the same top speed as keyboard / original pad code.
+    control = I_JOYSTICK;
+    SDL_JoystickSetVirtualAxis(pad[0], SDL_CONTROLLER_AXIS_LEFTX, 32767);
+    SDL_JoystickSetVirtualAxis(pad[0], SDL_CONTROLLER_AXIS_LEFTY, 32767);
+    SDL_JoystickSetVirtualAxis(pad[1], SDL_CONTROLLER_AXIS_LEFTX, -32768);
+    SDL_JoystickSetVirtualAxis(pad[1], SDL_CONTROLLER_AXIS_LEFTY, -32768);
+    SDL_JoystickUpdate();
+    IPT_MovePlayerPlr(0); IPT_MovePlayerPlr(1);
+    CHECK(players[0].addx == 10 && players[0].addy == 8);
+    CHECK(players[1].addx == -10 && players[1].addy == -8);
+    // Each player's controller slot, in every control mode.
+    CHECK(IPT_PlayerPadSlot(0) == 0 && IPT_PlayerPadSlot(1) == 1);
+    control = I_KEYBOARD;
+    CHECK(IPT_PlayerPadSlot(0) == -1 && IPT_PlayerPadSlot(1) == 0);
+    control = I_MOUSE;
+    CHECK(IPT_PlayerPadSlot(0) == -1 && IPT_PlayerPadSlot(1) == 0);
+    // Only the hit player's controller rumbles, whatever P1 uses.
+    control = I_KEYBOARD;
+    IPT_RumblePlayer(1, RUMBLE_LOW);
+    IPT_RumblePlayer(0, RUMBLE_LOW);
+    CHECK(joy_rumble_count[0] == 1 && joy_rumble_count[1] == 0);
+    control = I_JOYSTICK;
+    IPT_RumblePlayer(1, RUMBLE_MEDIUM);
+    CHECK(joy_rumble_count[0] == 1 && joy_rumble_count[1] == 1);
+    haptic = 0; IPT_RumblePlayer(0, RUMBLE_HIGH);
+    CHECK(joy_rumble_count[0] == 1);
+    // Single player keeps the original rule: rumble only in gamepad mode.
+    haptic = 1; num_players = 1;
+    control = I_KEYBOARD; IPT_RumblePlayer(0, RUMBLE_LOW); CHECK(joy_rumble_count[0] == 1);
+    control = I_JOYSTICK; IPT_RumblePlayer(0, RUMBLE_LOW); CHECK(joy_rumble_count[0] == 2);
+    num_players = 2;
+    IPT_CloJoy(1);
+    for (int i = 0; i < 2; i++) CHECK(SDL_JoystickDetachVirtual(DeviceIndex(instance[i])) == 0);
+    CHECK(IPT_PlayerPadSlot(0) == -1 && IPT_PlayerPadSlot(1) == -1);
+    IPT_RumblePlayer(1, RUMBLE_LOW); // no pad: no-op
+    SDL_Quit();
+    std::puts("PASS full analog stick speed, per-player controller slots and per-player rumble");
+}
+
+static void EnemyRams()
+{
+    Reset(); players[1] = players[0]; // both ships inside the enemy
+    SPRITE_SHIP enemy = {};
+    enemy.x = players[0].cx - 20; enemy.x2 = players[0].cx + 20;
+    enemy.y = players[0].cy - 20; enemy.y2 = players[0].cy + 20;
+    enemy.width = enemy.height = 40; enemy.hits = 100;
+    ENEMY_RamPlayers(&enemy);
+    CHECK(players[0].energy == 90 && players[1].energy == 90);
+    CHECK(enemy.hits == 100 - PLAYERWIDTH);
+    players[1].alive = 0; players[0].cx = enemy.x2 + 1; // one dead, one clear
+    ENEMY_RamPlayers(&enemy);
+    CHECK(players[0].energy == 90 && players[1].energy == 90 && enemy.hits == 100 - PLAYERWIDTH);
+    std::puts("PASS an enemy ramming overlapping ships damages each living ship it touches");
+}
+
+extern SHOTS first_shots, last_shots;
+extern SHOTS *SHOTS_Get(void);
+extern ANIMS first_anims, last_anims;
+extern ANIMLIB animlib[];
+
+static void DeadOwnerEffects()
+{
+    SHOT_LIB beam = {};
+    beam.type = S_FORWARD_LASER; beam.beam = S_LINE;
+    beam.numframes = 100; beam.meffect = 1; beam.fplrx = beam.fplry = 1;
+    animlib[A_PLAYER_SHOOT].numframes = 100;
+    animlib[A_PLAYER_SHOOT].playerflag = 1;
+    for (int count = 1; count <= 2; count++)
+    {
+        Reset(count); SHOTS_Clear();
+        g_shot_owner = 0;
+        SHOTS *shot = SHOTS_Get(); CHECK(shot);
+        shot->lib = &beam; shot->startx = players[0].cx; shot->starty = players[0].cy;
+        ANIMS_StartPlayerAnim(A_PLAYER_SHOOT, 0, 0, 0);
+        SHOTS_Think(); ANIMS_Think();
+        CHECK(first_shots.next == shot && first_anims.next != &last_anims); // owner alive
+        players[0].alive = 0; players[0].energy = 0;
+        SHOTS_Think(); ANIMS_Think();
+        if (count == 2)
+        {
+            // Co-op: the wreck's beam and muzzle flash end; nothing jumps to P2.
+            CHECK(first_shots.next == &last_shots && first_anims.next == &last_anims);
+        }
+        else
+        {
+            // Single player keeps the original behaviour.
+            CHECK(first_shots.next == shot && first_anims.next != &last_anims);
+        }
+        SHOTS_Clear(); ANIMS_Clear();
+    }
+    std::puts("PASS a destroyed co-op ship's beams and locked effects end with it (1P unchanged)");
+}
+
+static unsigned char screen[64000];
+static char test_pal[768];
+
+// Rows a bar has filled in one screen column (bars use every other line).
+static int Filled(int x)
+{
+    int n = 0;
+    for (int row = 0; row < MAX_SHIELD; row++)
+        if (screen[(199 - row * 2) * 320 + x]) n++;
+    return n;
+}
+
+static int Pixel(int x, int row) { return screen[(199 - row * 2) * 320 + x]; }
+
+// Synthetic palette (warm shield ramp at 65-74, blue ramp at 100-109) and an
+// in-memory screen, so HUD drawing can be checked without assets or a window.
+static void SetupHudScreen()
+{
+    std::memset(test_pal, 0, sizeof(test_pal));
+    for (int k = 0; k <= SHIELD_COLOR_RUN; k++)
+    {
+        int v = 60 - k * 4;
+        char *warm = &test_pal[(SHIELD_COLOR_TOP - k) * 3];
+        warm[0] = (char)v; warm[1] = (char)(v / 3);
+        char *blue = &test_pal[(100 + k) * 3];
+        blue[0] = (char)(v / 4); blue[1] = (char)((v * 5) / 8); blue[2] = (char)v;
+    }
+    palette = test_pal; displayscreen = (char*)screen;
+    for (int y = 0; y < 200; y++) ylookup[y] = y * 320;
+    std::memset(screen, 0, sizeof(screen));
+    RAP_InitSuperShieldRamp();
+}
+
+static void CoopShieldHud()
+{
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    SetupHudScreen();
+    const char *ramp = RAP_SuperShieldRamp();
+    for (int k = 0; k <= SHIELD_COLOR_RUN; k++) CHECK((unsigned char)ramp[k] == 100 + k);
+
+    Reset(); std::memset(screen, 0, sizeof(screen));
+    players[0].energy = 60; players[1].energy = 40;
+    RAP_DisplayCoopShields();
+    for (int x = 308; x <= 311; x++) CHECK(Filled(x) == 60);  // P1, right
+    for (int x = 8; x <= 11; x++) CHECK(Filled(x) == 40);     // P2, left
+    for (int x : {3, 4, 5, 314, 315, 316}) CHECK(Filled(x) == 0); // no super yet
+    for (int x : {2, 6, 7, 12, 312, 313, 317}) CHECK(Filled(x) == 0); // gaps stay clear
+    CHECK(Pixel(308, 0) == SHIELD_COLOR_TOP && Pixel(8, 0) == SHIELD_COLOR_TOP);
+
+    // Super-shield active: shown on both sides, and P2's own shield stays visible.
+    OBJS_GetLib(S_SUPER_SHIELD)->start_cnt = 80; OBJS_Add(S_SUPER_SHIELD);
+    RAP_DisplayCoopShields();
+    for (int x : {3, 4, 5, 314, 315, 316}) CHECK(Filled(x) == 80);
+    for (int x = 8; x <= 11; x++) CHECK(Filled(x) == 40);
+    for (int x = 308; x <= 311; x++) CHECK(Filled(x) == 60);
+    CHECK(Pixel(3, 0) == 100 && Pixel(316, 0) == 100 && Pixel(3, 79) != Pixel(3, 0));
+    CHECK(Pixel(3, 0) != Pixel(8, 0)); // distinct from the ship's shield colors
+
+    // A destroyed P2 shows an empty bar; super and P1 are unaffected.
+    players[1].alive = 0; players[1].energy = 0;
+    RAP_DisplayCoopShields();
+    for (int x = 8; x <= 11; x++) CHECK(Filled(x) == 0);
+    CHECK(Filled(4) == 80 && Filled(309) == 60);
+
+    // A big hit uses up the super-shield: its bars clear, P1's shield is untouched.
+    OBJS_SubEnergyPlr(0, 200);
+    CHECK(OBJS_GetAmt(S_SUPER_SHIELD) == 0 && players[0].energy == 60);
+    RAP_DisplayCoopShields();
+    CHECK(Filled(4) == 0 && Filled(315) == 0);
+
+    // The single-player bar is unchanged: 4 px, original colors.
+    std::memset(screen, 0, sizeof(screen));
+    RAP_DisplayShieldLevel(MAP_RIGHT + 4, 30);
+    CHECK(Filled(308) == 30 && Filled(311) == 30 && !Filled(312) && Pixel(308, 0) == SHIELD_COLOR_TOP);
+
+    palette = saved_pal; displayscreen = saved_screen;
+    std::puts("PASS co-op HUD keeps both shields visible, with the shared super-shield on both sides");
+}
+
+static void AltGrShadow()
+{
+    int saved = ipt_altgr_adds_lctrl;
+    // -1 = auto-detect (always "no AltGr shadow" off Windows), 0 = layout without
+    // AltGr (US), 1 = Windows layout with AltGr (German, French, ...).
+    for (int mode = -1; mode <= 1; mode++)
+    {
+        int altgr_layout = mode == 1;
+        ipt_altgr_adds_lctrl = mode;
+        // P1 presses Right Alt to cycle while Left Ctrl is down: on an AltGr layout
+        // the Ctrl is Windows' shadow; otherwise it is P2's genuine fire chord.
+        Reset(); keyboard[SC_RIGHT_ALT] = keyboard[SC_CTRL] = 1;
+        IPT_MovePlayerPlr(0); IPT_MovePlayerPlr(1);
+        CHECK(players[0].buttons[1]);                           // P1 cycles either way
+        CHECK(players[1].buttons[0] == (altgr_layout ? 0 : 1)); // genuine chord keeps P2 firing
+        // P2's own fire and cycle keys are unaffected when Right Alt is up.
+        Reset(); keyboard[SC_CTRL] = keyboard[SC_ALT] = 1;
+        IPT_MovePlayerPlr(1);
+        CHECK(players[1].buttons[0] && players[1].buttons[1]);
+    }
+    ipt_altgr_adds_lctrl = saved;
+    std::puts("PASS P1's AltGr no longer fires P2 on AltGr layouts; genuine Ctrl+Right Alt chords still fire");
+}
+
+static const int SOAK_MAX_ANIMS = 100; // MAX_ANIMS in anims.cpp
+
+// Deterministic pseudo-random source for the soak test.
+static unsigned soak_seed = 12345;
+static int Rand(int n) { soak_seed = soak_seed * 1103515245u + 12345u; return (int)((soak_seed >> 16) % (unsigned)n); }
+
+static void CheckSoakInvariants()
+{
+    int count = 0;
+    for (SHOTS *s = first_shots.next; s != &last_shots; s = s->next)
+    {
+        CHECK(++count <= MAX_SHOTS && s->lib && s->next->prev == s);
+        if (num_players > 1 && (s->lib->fplrx || s->lib->fplry))
+            CHECK(RAP_PlayerIsLiving(s->owner)); // no beam left on a wreck
+    }
+    count = 0;
+    for (ANIMS *a = first_anims.next; a != &last_anims; a = a->next)
+    {
+        CHECK(++count <= SOAK_MAX_ANIMS && a->lib && a->next->prev == a);
+        if (num_players > 1 && a->lib->playerflag && a->player >= 0)
+            CHECK(RAP_PlayerIsLiving(a->player)); // no effect jumped from a wreck
+    }
+    count = 0;
+    for (ESHOT *e = first_eshot.next; e != &last_eshot; e = e->next)
+        CHECK(++count <= 80 && e->lib && e->next->prev == e);
+    count = 0;
+    for (BONUS *b = first_bonus.next; b != &last_bonus; b = b->next)
+        CHECK(++count <= 200 && b->next->prev == b);
+    int super = OBJS_GetAmt(S_SUPER_SHIELD);
+    if (super > MAX_SHIELD) super = MAX_SHIELD;
+    for (int i = 0; i < num_players; i++)
+    {
+        CHECK(players[i].energy >= 0 && players[i].energy <= MAX_SHIELD);
+        if (!players[i].alive) CHECK(players[i].energy == 0); // nothing revives a wreck mid-mission
+        if (startendwave == -1 && players[i].alive)
+        {
+            CHECK(players[i].x >= PLAYERMINX && players[i].x + PLAYERWIDTH <= PLAYERMAXX);
+            CHECK(players[i].y >= MINPLAYERY && players[i].y <= MAXPLAYERY);
+            CHECK(players[i].cx == players[i].x + PLAYERWIDTH / 2);
+        }
+        int slot = IPT_PlayerPadSlot(i);
+        CHECK(slot == -1 || IPT_JoyPadAttached(slot));
+    }
+    int attached = 0;
+    for (int i = 0; i < MAX_CONTROLLERS; i++) attached += IPT_JoyPadAttached(i);
+    CHECK(attached == joy_num_pads);
+    if (num_players > 1)
+    {
+        CHECK(Filled(309) == (RAP_PlayerIsLiving(0) ? players[0].energy : 0));
+        CHECK(Filled(9) == (RAP_PlayerIsLiving(1) ? players[1].energy : 0));
+        CHECK(Filled(4) == super && Filled(315) == super);
+        CHECK(!Filled(6) && !Filled(13) && !Filled(312) && !Filled(318));
+    }
+}
+
+static void SetPadState(SDL_GameController *pad)
+{
+    SDL_Joystick *j = SDL_GameControllerGetJoystick(pad);
+    if (!j) return;
+    static const int axes[] = { -32768, -20000, 0, 0, 0, 20000, 32767 };
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_LEFTX, (Sint16)axes[Rand(7)]);
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_LEFTY, (Sint16)axes[Rand(7)]);
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_TRIGGERLEFT, Rand(4) ? -32768 : 32767);
+    SDL_JoystickSetVirtualAxis(j, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Rand(3) ? -32768 : 32767);
+    for (int b = SDL_CONTROLLER_BUTTON_A; b <= SDL_CONTROLLER_BUTTON_DPAD_RIGHT; b++)
+        SDL_JoystickSetVirtualButton(j, b, Rand(5) == 0);
+}
+
+// Random co-op sessions across every system that runs without assets. Each
+// frame mirrors the game loop's order, then checks invariants.
+static void CoopSoak()
+{
+    SHOT_LIB beam = {}, bullet = {};
+    beam.type = S_FORWARD_LASER; beam.beam = S_LINE; beam.meffect = 1;
+    beam.fplrx = beam.fplry = 1;
+    bullet.type = S_FORWARD_GUNS; bullet.beam = S_LINE; bullet.meffect = 1;
+    ESHOT_LIB bolt = {}, laser = {};
+    bolt.num_frames = 4; bolt.speed = 4; bolt.hits = 3;
+    laser.num_frames = 10; laser.hits = 2;
+    static SPRITE gun_lib; static SPRITE_SHIP gunner;
+    gunner.lib = &gun_lib;
+    animlib[A_PLAYER_SHOOT].playerflag = 1;
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    int saved_altgr = ipt_altgr_adds_lctrl;
+    // CI uses the fixed default; set RAPTOR_SOAK_SEED to explore other runs.
+    if (const char *seed = std::getenv("RAPTOR_SOAK_SEED"))
+        soak_seed = (unsigned)std::strtoul(seed, NULL, 10);
+    SetupHudScreen();
+    CHECK(SDL_Init(SDL_INIT_GAMECONTROLLER) == 0);
+    std::vector<SDL_JoystickID> pads;
+    const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_RIGHT_CTRL, SC_RIGHT_ALT, SC_ENTER,
+                         SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
+    const int specials[] = { S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB };
+    int frames = 0, deaths = 0, rams = 0, eshots = 0, pickups = 0, plugs = 0, missions = 0;
+    // Control mode, difficulty and player count are independent dimensions:
+    // every 24 missions run all 3 x 4 x 2 combinations; 72 missions run each
+    // three times, twice without and once with the AltGr shadow setting.
+    for (int mission = 0; mission < 72; mission++, missions++)
+    {
+        int count = (mission / 12) % 2 ? 1 : 2;
+        Reset(count); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
+        IPT_CloJoy(0); // Reset() zeroes the pad count; recount the pads still plugged in
+        static const int modes[] = { I_KEYBOARD, I_JOYSTICK, I_MOUSE };
+        control = modes[mission % 3];
+        curplr_diff = (mission / 3) % 4;     // DIFF_0 .. DIFF_3
+        ipt_altgr_adds_lctrl = (mission / 24) % 2;
+        // Reset() reinitialises the object table; firing needs asset-free stubs.
+        OBJS_Add(S_FORWARD_GUNS);
+        OBJS_GetLib(S_FORWARD_GUNS)->actf = Fire;
+        for (int sp : specials) OBJS_GetLib(sp)->actf = Fire;
+        std::memset(screen, 0, sizeof(screen));
+        for (int t = 0; t < 400; t++, frames++)
+        {
+            // Controllers come and go, as SDL device events would report.
+            if (Rand(120) == 0)
+            {
+                if (pads.size() < 3 && (pads.empty() || Rand(2)))
+                {
+                    int device = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, 6, 16, 0);
+                    CHECK(device >= 0);
+                    pads.push_back(SDL_JoystickGetDeviceInstanceID(device));
+                    IPT_CalJoy();
+                }
+                else
+                {
+                    int k = Rand((int)pads.size());
+                    CHECK(SDL_JoystickDetachVirtual(DeviceIndex(pads[k])) == 0);
+                    pads.erase(pads.begin() + k);
+                    SDL_PumpEvents(); IPT_CloJoy(0);
+                }
+                plugs++;
+            }
+            for (int i = 0; i < MAX_CONTROLLERS; i++)
+                if (IPT_JoyPadAttached(i)) SetPadState(ControllerHandles[i]);
+            SDL_JoystickUpdate();
+            for (int k : keys) keyboard[k] = Rand(3) == 0;
+            cur_mx = Rand(320); cur_my = Rand(200);
+            mouseb1 = Rand(3) == 0; mouseb2 = Rand(8) == 0; mouseb3 = Rand(12) == 0;
+
+            for (int i = 0; i < num_players; i++) IPT_MovePlayerPlr(i);
+            RAP_UsePlayerWeapons();
+            if (Rand(40) == 0) OBJS_Add(specials[Rand(3)]);
+
+            if (Rand(3) == 0)
+            {
+                g_shot_owner = Rand(num_players);
+                SHOTS *s = SHOTS_Get();
+                if (s)
+                {
+                    s->lib = Rand(2) ? &beam : &bullet;
+                    s->lib->numframes = 3 + Rand(40);
+                    s->startx = players[s->owner].cx; s->starty = players[s->owner].cy;
+                }
+            }
+            if (Rand(4) == 0)
+            {
+                animlib[A_PLAYER_SHOOT].numframes = 2 + Rand(30);
+                ANIMS_StartPlayerAnim(A_PLAYER_SHOOT, 0, 0, Rand(num_players + 1) - 1);
+            }
+            if (Rand(5) == 0)
+            {
+                // Aimed enemy bolt at the nearest living ship, or a vertical laser.
+                ESHOT *e = ESHOT_Get();
+                if (e)
+                {
+                    eshots++;
+                    if (Rand(8) == 0)
+                    {
+                        gunner.x = 20 + Rand(260); gunner.y = Rand(60);
+                        e->lib = &laser; e->en = &gunner; e->type = ES_LASER;
+                    }
+                    else
+                    {
+                        e->lib = &bolt; e->type = ES_ATPLAYER; e->speed = 1;
+                        e->move.x = Rand(320); e->move.y = Rand(120);
+                        int ti = RAP_NearestPlayerTo(e->move.x, e->move.y);
+                        e->move.x2 = players[ti].cx; e->move.y2 = players[ti].cy;
+                        InitMobj(&e->move);
+                    }
+                }
+            }
+            if (Rand(10) == 0)
+            {
+                SPRITE_SHIP enemy = {};
+                int target = Rand(num_players);
+                enemy.x = players[target].cx - 10 - Rand(20); enemy.x2 = enemy.x + 40;
+                enemy.y = players[target].cy - 10 - Rand(20); enemy.y2 = enemy.y + 40;
+                enemy.width = enemy.height = 8 + Rand(40); enemy.hits = 100;
+                ENEMY_RamPlayers(&enemy); rams++;
+            }
+            if (Rand(25) == 0)
+            {
+                int who = Rand(num_players);
+                int dx = Rand(24) - 12;
+                BONUS_Add(S_ENERGY, players[who].cx - MAP_LEFT + dx, players[who].cy - 1);
+                pickups++;
+            }
+            // Draw random values in sequence: argument evaluation order differs by compiler.
+            if (Rand(6) == 0) { int who = Rand(num_players); OBJS_SubEnergyPlr(who, 1 + Rand(12)); }
+            // Direct heals hit dead ships too, so the guard inside the heal itself is exercised.
+            if (Rand(20) == 0) OBJS_AddEnergyPlr(Rand(num_players), MAX_SHIELD / 4);
+            if (Rand(150) == 0 && OBJS_GetAmt(S_SUPER_SHIELD) < 1)
+            {
+                OBJS_GetLib(S_SUPER_SHIELD)->start_cnt = 10 + Rand(90);
+                OBJS_Add(S_SUPER_SHIELD);
+            }
+            if (t >= 360)
+            {
+                if (t == 360) { startendwave = END_FLYOFF; IPT_PauseControl(1); }
+                RAP_FlyPlayersOffscreen();
+            }
+            ESHOT_Think(); BONUS_Think(); SHOTS_Think(); ANIMS_Think(); OBJS_Think();
+            RAP_ApplyLowShieldDamage();
+            for (int i = 0; i < num_players; i++)
+                if (players[i].alive && players[i].energy <= 0)
+                {
+                    // Same transition RAP_DisplayStats makes for a destroyed ship.
+                    players[i].alive = players[i].draw = 0; deaths++;
+                }
+            if (num_players > 1) RAP_DisplayCoopShields();
+            CheckSoakInvariants();
+            if (RAP_LivingPlayerCount() == 0) break;
+        }
+        IPT_PauseControl(0);
+        // A surviving crew must carry a positive shield into the store and save game.
+        if (RAP_LivingPlayerCount() > 0)
+        {
+            OBJS_SyncEnergyFromPlayers();
+            CHECK(OBJS_GetAmt(S_ENERGY) > 0);
+        }
+    }
+    // Coverage floors, well below what any seed reaches, so the run can't silently shrink.
+    CHECK(frames > 15000 && deaths > 15 && rams > 1500 && eshots > 3000);
+    CHECK(pickups > 600 && plugs > 100 && missions == 72);
+    SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
+    IPT_CloJoy(1);
+    for (SDL_JoystickID id : pads) CHECK(SDL_JoystickDetachVirtual(DeviceIndex(id)) == 0);
+    SDL_Quit();
+    palette = saved_pal; displayscreen = saved_screen; ipt_altgr_adds_lctrl = saved_altgr;
+    std::printf("PASS soak: %d frames, %d missions, %d deaths, %d rams, %d enemy shots, "
+                "%d pickups, %d controller changes; all invariants held\n",
+                frames, missions, deaths, rams, eshots, pickups, plugs);
+}
+
 int main()
 {
     KeyboardAndMouse(); Controllers(); Replays(); Weapons(); Shields();
     ControllerRemoval(); LaserTargets(); HealthPickups(); DamageEvents(); MissionExit();
-    std::puts("All 10 co-op regression groups passed");
+    FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
+    CoopShieldHud(); AltGrShadow(); CoopSoak();
+    std::puts("All 17 co-op regression groups passed");
     return 0;
 }

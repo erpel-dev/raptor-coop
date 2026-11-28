@@ -439,8 +439,7 @@ ESHOT_Think(
                     {
                         shot->move.y2 = players[target].cy + (wrand() % 4) - 2;
                         OBJS_SubEnergyPlr(target, lib->hits);
-                        if (haptic && control == 2)
-                            IPT_CalJoyRumbleLow();
+                        IPT_RumblePlayer(target, RUMBLE_LOW);
                     }
                 }
             }
@@ -507,10 +506,7 @@ ESHOT_Think(
                         ANIMS_StartAnim(A_SMALL_AIR_EXPLO, shot->x, shot->y);
                         shot->doneflag = 1;
                         OBJS_SubEnergyPlr(pi, lib->hits);
-                        if ((haptic) && (control == 2))
-                        {
-                            IPT_CalJoyRumbleLow();
-                        }
+                        IPT_RumblePlayer(pi, RUMBLE_LOW);
                         break;
                     }
                 }

@@ -19,6 +19,7 @@ extern int control;
 extern int haptic;
 extern int joy_ipt_MenuNew;
 extern int g_addx, g_addy;
+extern int ipt_altgr_adds_lctrl;
 
 void IPT_LoadPrefs(void);
 void IPT_GetButtons(void);
@@ -30,3 +31,15 @@ void IPT_MovePlayerPlr(int pidx);
 void IPT_SampleButtonsPlr(int pidx);
 void IPT_End(void);
 void IPT_Init(void);
+int IPT_BlocksFullScreenShortcut(void);
+void IPT_SetPauseScreen(int open);
+int IPT_PlayerPadSlot(int pidx);
+
+typedef enum
+{
+	RUMBLE_LOW,
+	RUMBLE_MEDIUM,
+	RUMBLE_HIGH
+} IPT_RUMBLE;
+
+void IPT_RumblePlayer(int pidx, IPT_RUMBLE level);
