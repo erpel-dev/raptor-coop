@@ -529,9 +529,10 @@ static int Filled(int x)
 
 static int Pixel(int x, int row) { return screen[(199 - row * 2) * 320 + x]; }
 
-static void CoopShieldHud()
+// Synthetic palette (warm shield ramp at 65-74, blue ramp at 100-109) and an
+// in-memory screen, so HUD drawing can be checked without assets or a window.
+static void SetupHudScreen()
 {
-    // Synthetic palette: a warm shield ramp at 65-74 and a blue ramp at 100-109.
     std::memset(test_pal, 0, sizeof(test_pal));
     for (int k = 0; k <= SHIELD_COLOR_RUN; k++)
     {
@@ -541,10 +542,16 @@ static void CoopShieldHud()
         char *blue = &test_pal[(100 + k) * 3];
         blue[0] = (char)(v / 4); blue[1] = (char)((v * 5) / 8); blue[2] = (char)v;
     }
-    char *saved_pal = palette, *saved_screen = displayscreen;
     palette = test_pal; displayscreen = (char*)screen;
     for (int y = 0; y < 200; y++) ylookup[y] = y * 320;
+    std::memset(screen, 0, sizeof(screen));
     RAP_InitSuperShieldRamp();
+}
+
+static void CoopShieldHud()
+{
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    SetupHudScreen();
     const char *ramp = RAP_SuperShieldRamp();
     for (int k = 0; k <= SHIELD_COLOR_RUN; k++) CHECK((unsigned char)ramp[k] == 100 + k);
 
@@ -587,12 +594,141 @@ static void CoopShieldHud()
     std::puts("PASS co-op HUD keeps both shields visible, with the shared super-shield on both sides");
 }
 
+static const int SOAK_MAX_ANIMS = 100; // MAX_ANIMS in anims.cpp
+
+// Deterministic pseudo-random source for the soak test.
+static unsigned soak_seed = 12345;
+static int Rand(int n) { soak_seed = soak_seed * 1103515245u + 12345u; return (int)((soak_seed >> 16) % (unsigned)n); }
+
+static void CheckSoakInvariants(int frame)
+{
+    int count = 0;
+    for (SHOTS *s = first_shots.next; s != &last_shots; s = s->next)
+    {
+        CHECK(++count <= MAX_SHOTS && s->lib && s->next->prev == s);
+        if (num_players > 1 && (s->lib->fplrx || s->lib->fplry))
+            CHECK(RAP_PlayerIsLiving(s->owner)); // no beam left on a wreck
+    }
+    count = 0;
+    for (ANIMS *a = first_anims.next; a != &last_anims; a = a->next)
+    {
+        CHECK(++count <= SOAK_MAX_ANIMS && a->lib && a->next->prev == a);
+        if (num_players > 1 && a->lib->playerflag && a->player >= 0)
+            CHECK(RAP_PlayerIsLiving(a->player)); // no effect jumped from a wreck
+    }
+    int super = OBJS_GetAmt(S_SUPER_SHIELD);
+    if (super > MAX_SHIELD) super = MAX_SHIELD;
+    for (int i = 0; i < num_players; i++)
+    {
+        CHECK(players[i].energy >= 0 && players[i].energy <= MAX_SHIELD);
+        if (startendwave == -1 && players[i].alive)
+        {
+            CHECK(players[i].x >= PLAYERMINX && players[i].x + PLAYERWIDTH <= PLAYERMAXX);
+            CHECK(players[i].y >= MINPLAYERY && players[i].y <= MAXPLAYERY);
+            CHECK(players[i].cx == players[i].x + PLAYERWIDTH / 2);
+        }
+    }
+    if (num_players > 1)
+    {
+        CHECK(Filled(309) == (RAP_PlayerIsLiving(0) ? players[0].energy : 0));
+        CHECK(Filled(9) == (RAP_PlayerIsLiving(1) ? players[1].energy : 0));
+        CHECK(Filled(4) == super && Filled(315) == super);
+        CHECK(!Filled(6) && !Filled(13) && !Filled(312) && !Filled(318));
+    }
+    (void)frame;
+}
+
+static void CoopSoak()
+{
+    SHOT_LIB beam = {}, bullet = {};
+    beam.type = S_FORWARD_LASER; beam.beam = S_LINE; beam.meffect = 1;
+    beam.fplrx = beam.fplry = 1;
+    bullet.type = S_FORWARD_GUNS; bullet.beam = S_LINE; bullet.meffect = 1;
+    animlib[A_PLAYER_SHOOT].playerflag = 1;
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    SetupHudScreen();
+    const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_RIGHT_CTRL, SC_RIGHT_ALT, SC_ENTER,
+                         SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
+    int frames = 0, deaths = 0, rams = 0, beams_cut = 0, missions = 0;
+    for (int mission = 0; mission < 40; mission++, missions++)
+    {
+        int count = mission % 4 == 3 ? 1 : 2; // every fourth mission is single player
+        Reset(count); SHOTS_Clear(); ANIMS_Clear();
+        // Reset() reinitialises the object table; firing needs the asset-free stub.
+        OBJS_Add(S_FORWARD_GUNS);
+        OBJS_GetLib(S_FORWARD_GUNS)->actf = Fire;
+        std::memset(screen, 0, sizeof(screen));
+        for (int t = 0; t < 400; t++, frames++)
+        {
+            for (int k : keys) keyboard[k] = Rand(3) == 0;
+            for (int i = 0; i < num_players; i++) IPT_MovePlayerPlr(i);
+            RAP_UsePlayerWeapons();
+            if (Rand(3) == 0)
+            {
+                g_shot_owner = Rand(num_players);
+                SHOTS *s = SHOTS_Get();
+                if (s)
+                {
+                    s->lib = Rand(2) ? &beam : &bullet;
+                    s->lib->numframes = 3 + Rand(40);
+                    s->startx = players[s->owner].cx; s->starty = players[s->owner].cy;
+                }
+            }
+            if (Rand(4) == 0)
+            {
+                animlib[A_PLAYER_SHOOT].numframes = 2 + Rand(30);
+                ANIMS_StartPlayerAnim(A_PLAYER_SHOOT, 0, 0, Rand(num_players + 1) - 1);
+            }
+            if (Rand(10) == 0)
+            {
+                SPRITE_SHIP enemy = {};
+                int target = Rand(num_players);
+                enemy.x = players[target].cx - 10 - Rand(20); enemy.x2 = enemy.x + 40;
+                enemy.y = players[target].cy - 10 - Rand(20); enemy.y2 = enemy.y + 40;
+                enemy.width = enemy.height = 8 + Rand(40); enemy.hits = 100;
+                ENEMY_RamPlayers(&enemy); rams++;
+            }
+            // Draw random values in sequence: argument evaluation order differs by compiler.
+            if (Rand(6) == 0) { int who = Rand(num_players); OBJS_SubEnergyPlr(who, 1 + Rand(12)); }
+            if (Rand(20) == 0) OBJS_AddEnergyPlr(Rand(num_players), MAX_SHIELD / 4);
+            if (Rand(150) == 0 && OBJS_GetAmt(S_SUPER_SHIELD) < 1)
+            {
+                OBJS_GetLib(S_SUPER_SHIELD)->start_cnt = 10 + Rand(90);
+                OBJS_Add(S_SUPER_SHIELD);
+            }
+            for (int i = 0; i < num_players; i++)
+                if (players[i].alive && players[i].energy <= 0)
+                {
+                    // Same transition RAP_DisplayStats makes for a destroyed ship.
+                    for (SHOTS *s = first_shots.next; s != &last_shots; s = s->next)
+                        if (s->owner == i && (s->lib->fplrx || s->lib->fplry)) beams_cut++;
+                    players[i].alive = players[i].draw = 0; deaths++;
+                }
+            if (RAP_LivingPlayerCount() == 0) break;
+            if (t >= 360)
+            {
+                if (t == 360) { startendwave = END_FLYOFF; IPT_PauseControl(1); }
+                RAP_FlyPlayersOffscreen();
+            }
+            SHOTS_Think(); ANIMS_Think();
+            if (num_players > 1) RAP_DisplayCoopShields();
+            CheckSoakInvariants(frames);
+        }
+        IPT_PauseControl(0);
+    }
+    CHECK(frames > 10000 && deaths > 10 && rams > 500 && beams_cut > 0 && missions == 40);
+    SHOTS_Clear(); ANIMS_Clear();
+    palette = saved_pal; displayscreen = saved_screen;
+    std::printf("PASS soak: %d frames over %d missions (%d deaths, %d rams), all invariants held\n",
+                frames, missions, deaths, rams);
+}
+
 int main()
 {
     KeyboardAndMouse(); Controllers(); Replays(); Weapons(); Shields();
     ControllerRemoval(); LaserTargets(); HealthPickups(); DamageEvents(); MissionExit();
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
-    CoopShieldHud();
-    std::puts("All 15 co-op regression groups passed");
+    CoopShieldHud(); CoopSoak();
+    std::puts("All 16 co-op regression groups passed");
     return 0;
 }
