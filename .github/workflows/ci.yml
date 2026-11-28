@@ -43,7 +43,8 @@ jobs:
             platform: linux-x86_64
           - os: windows-2022
             platform: windows-x86_64
-          - os: macos-14
+          # macos-14 was retired on 2026-11-02; macos-15 is also Apple Silicon (arm64).
+          - os: macos-15
             platform: macos
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5, Node.js 24
