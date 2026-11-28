@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include "SDL.h"
 #include "demo.h"
 #include "anims.h"
@@ -16,6 +17,8 @@
 #include "player.h"
 #include "ptrapi.h"
 #include "shots.h"
+#include "gfxapi.h"
+#include "rap.h"
 
 extern int control_pause, k_Up, k_Down, k_Left, k_Right;
 extern int k_Fire, k_FireSp, k_ChangeSp, k_Mega, m_lookup[3];
@@ -512,11 +515,84 @@ static void DeadOwnerEffects()
     std::puts("PASS a destroyed co-op ship's beams and locked effects end with it (1P unchanged)");
 }
 
+static unsigned char screen[64000];
+static char test_pal[768];
+
+// Rows a bar has filled in one screen column (bars use every other line).
+static int Filled(int x)
+{
+    int n = 0;
+    for (int row = 0; row < MAX_SHIELD; row++)
+        if (screen[(199 - row * 2) * 320 + x]) n++;
+    return n;
+}
+
+static int Pixel(int x, int row) { return screen[(199 - row * 2) * 320 + x]; }
+
+static void CoopShieldHud()
+{
+    // Synthetic palette: a warm shield ramp at 65-74 and a blue ramp at 100-109.
+    std::memset(test_pal, 0, sizeof(test_pal));
+    for (int k = 0; k <= SHIELD_COLOR_RUN; k++)
+    {
+        int v = 60 - k * 4;
+        char *warm = &test_pal[(SHIELD_COLOR_TOP - k) * 3];
+        warm[0] = (char)v; warm[1] = (char)(v / 3);
+        char *blue = &test_pal[(100 + k) * 3];
+        blue[0] = (char)(v / 4); blue[1] = (char)((v * 5) / 8); blue[2] = (char)v;
+    }
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    palette = test_pal; displayscreen = (char*)screen;
+    for (int y = 0; y < 200; y++) ylookup[y] = y * 320;
+    RAP_InitSuperShieldRamp();
+    const char *ramp = RAP_SuperShieldRamp();
+    for (int k = 0; k <= SHIELD_COLOR_RUN; k++) CHECK((unsigned char)ramp[k] == 100 + k);
+
+    Reset(); std::memset(screen, 0, sizeof(screen));
+    players[0].energy = 60; players[1].energy = 40;
+    RAP_DisplayCoopShields();
+    for (int x = 308; x <= 311; x++) CHECK(Filled(x) == 60);  // P1, right
+    for (int x = 8; x <= 11; x++) CHECK(Filled(x) == 40);     // P2, left
+    for (int x : {3, 4, 5, 314, 315, 316}) CHECK(Filled(x) == 0); // no super yet
+    for (int x : {2, 6, 7, 12, 312, 313, 317}) CHECK(Filled(x) == 0); // gaps stay clear
+    CHECK(Pixel(308, 0) == SHIELD_COLOR_TOP && Pixel(8, 0) == SHIELD_COLOR_TOP);
+
+    // Super-shield active: shown on both sides, and P2's own shield stays visible.
+    OBJS_GetLib(S_SUPER_SHIELD)->start_cnt = 80; OBJS_Add(S_SUPER_SHIELD);
+    RAP_DisplayCoopShields();
+    for (int x : {3, 4, 5, 314, 315, 316}) CHECK(Filled(x) == 80);
+    for (int x = 8; x <= 11; x++) CHECK(Filled(x) == 40);
+    for (int x = 308; x <= 311; x++) CHECK(Filled(x) == 60);
+    CHECK(Pixel(3, 0) == 100 && Pixel(316, 0) == 100 && Pixel(3, 79) != Pixel(3, 0));
+    CHECK(Pixel(3, 0) != Pixel(8, 0)); // distinct from the ship's shield colors
+
+    // A destroyed P2 shows an empty bar; super and P1 are unaffected.
+    players[1].alive = 0; players[1].energy = 0;
+    RAP_DisplayCoopShields();
+    for (int x = 8; x <= 11; x++) CHECK(Filled(x) == 0);
+    CHECK(Filled(4) == 80 && Filled(309) == 60);
+
+    // A big hit uses up the super-shield: its bars clear, P1's shield is untouched.
+    OBJS_SubEnergyPlr(0, 200);
+    CHECK(OBJS_GetAmt(S_SUPER_SHIELD) == 0 && players[0].energy == 60);
+    RAP_DisplayCoopShields();
+    CHECK(Filled(4) == 0 && Filled(315) == 0);
+
+    // The single-player bar is unchanged: 4 px, original colors.
+    std::memset(screen, 0, sizeof(screen));
+    RAP_DisplayShieldLevel(MAP_RIGHT + 4, 30);
+    CHECK(Filled(308) == 30 && Filled(311) == 30 && !Filled(312) && Pixel(308, 0) == SHIELD_COLOR_TOP);
+
+    palette = saved_pal; displayscreen = saved_screen;
+    std::puts("PASS co-op HUD keeps both shields visible, with the shared super-shield on both sides");
+}
+
 int main()
 {
     KeyboardAndMouse(); Controllers(); Replays(); Weapons(); Shields();
     ControllerRemoval(); LaserTargets(); HealthPickups(); DamageEvents(); MissionExit();
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
-    std::puts("All 14 co-op regression groups passed");
+    CoopShieldHud();
+    std::puts("All 15 co-op regression groups passed");
     return 0;
 }

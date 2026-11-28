@@ -89,6 +89,8 @@ void GFX_FadeStart(void);
 void GFX_FadeFrame(char *palette, int cur_step, int steps);
 void GFX_SetPalRange(int start, int end);
 void GFX_MakeLightTable(char *palette, char *ltable, int level);
+void GFX_GetRGB(char *pal, int num, int *red, int *green, int *blue);
+int GFX_Remap(char *pal, int red, int green, int blue);
 void GFX_MakeGreyTable(char *palette, char *ltable);
 void GFX_GetScreen(char *outmem, int x, int y, int lx, int ly);
 void GFX_PutTexture(char *intxt, int x, int y, int lx, int ly);

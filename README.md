@@ -126,8 +126,8 @@ can use it. Idle shield regeneration heals
 each living ship on difficulties that support it. A destroyed ship sits out the
 rest of the mission. All surviving ships fly out together at mission end; the next
 mission restores both ships using the surviving
-ship's shield level. The right shield bar shows P1; the left shows P2, or the shared
-super-shield while it is active.
+ship's shield level. The right shield bar shows P1 and the left shows P2. While the
+shared super-shield is active, it appears as a thinner blue bar on the outside of both.
 
 ## Build
 The project supports the compilers msvc, gcc and clang.  

@@ -77,6 +77,7 @@ typedef struct
 #define GAME3 ( gameflag[2] + gameflag[3] )
 
 #define SHIELD_COLOR_RUN 9
+#define SHIELD_COLOR_TOP 74   // palette index at the bottom of a shield bar
 #define SHIELD_LOW       10
 
 #define PLAYERWIDTH  32
@@ -172,4 +173,8 @@ void RAP_FreeMap(void);
 void RAP_LoadMap(void);
 int Do_Game(void);
 int RAP_LoadWin(void);
+void RAP_DisplayShieldLevel(int xpos, int level);
+void RAP_InitSuperShieldRamp(void);
+const char *RAP_SuperShieldRamp(void);
+void RAP_DisplayCoopShields(void);
 void ShutDown(int errcode);
