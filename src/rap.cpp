@@ -671,10 +671,10 @@ RAP_DisplayStats(
                 {
                     damage--;
                     
+                    // Only the ships whose hit cost the weapon.
                     for (int pi = 0; pi < num_players; pi++)
                     {
-                        if (players[pi].alive && players[pi].energy > 0
-                            && players[pi].energy <= SHIELD_LOW)
+                        if ((RAP_LowShieldHitMask() & (1 << pi)) && RAP_PlayerIsLiving(pi))
                             IPT_RumblePlayer(pi, RUMBLE_HIGH);
                     }
                 }
@@ -992,7 +992,9 @@ Do_Game(
             }
             SWD_SetClearFlag(0);
             RAP_ClearSides();
+            IPT_SetPauseScreen(1);  // Alt+Enter works while the pause dialog is up
             WIN_Pause();
+            IPT_SetPauseScreen(0);
             g_oldsuper = -1;
             g_oldshield = -1;
             RAP_ClearSides();

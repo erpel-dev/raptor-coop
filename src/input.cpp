@@ -11,6 +11,7 @@
 #include "i_video.h"
 #include "joyapi.h"
 #include "player.h"
+#include "i_kbdlayout.h"
 
 #define MAX_ADDX 10
 #define MAX_ADDY 8
@@ -38,14 +39,27 @@ int g_addx, g_addy;
 
 int ipt_start;
 int control_pause;
+int ipt_pause_screen;   // P / Start pause dialog open (input stays started)
 
-/* On international layouts Windows reports AltGr (P1's Right Alt) as Left Ctrl
- * + Right Alt, and SDL 2.28 passes the extra Left Ctrl through. */
+/* On layouts with AltGr (German, French, ...) Windows reports Right Alt as Left
+ * Ctrl + Right Alt, and SDL 2.28 passes the extra Left Ctrl through. On layouts
+ * without AltGr (US) both keys are genuine. -1 = detect, 0/1 = forced (tests). */
 #ifdef _WIN32
-int ipt_altgr_adds_lctrl = 1;
+int ipt_altgr_adds_lctrl = -1;
 #else
 int ipt_altgr_adds_lctrl = 0;
 #endif
+
+
+static int
+IPT_AltGrAddsLeftCtrl(
+    void
+)
+{
+    if (ipt_altgr_adds_lctrl >= 0)
+        return ipt_altgr_adds_lctrl;
+    return I_LayoutHasAltGr();
+}
 
 /*------------------------------------------------------------------------
    IPT_GetButtons () - Reads in Joystick and Keyboard game buttons
@@ -352,7 +366,15 @@ IPT_BlocksFullScreenShortcut(
     void
 )
 {
-    return ipt_start && num_players > 1;
+    return ipt_start && !ipt_pause_screen && num_players > 1;
+}
+
+void
+IPT_SetPauseScreen(
+    int open
+)
+{
+    ipt_pause_screen = open;
 }
 
 /***************************************************************************
@@ -598,7 +620,7 @@ IPT_GetP2KeyBoard(
         g_addy /= 2;
 
     // Ignore a Left Ctrl that may only be Windows' AltGr shadow of P1's Right Alt.
-    if (KBD_Key(SC_CTRL) && !(ipt_altgr_adds_lctrl && KBD_Key(SC_RIGHT_ALT)))
+    if (KBD_Key(SC_CTRL) && !(KBD_Key(SC_RIGHT_ALT) && IPT_AltGrAddsLeftCtrl()))
         buttons[0] = 1;
     if (KBD_Key(SC_ALT))
         buttons[1] = 1;

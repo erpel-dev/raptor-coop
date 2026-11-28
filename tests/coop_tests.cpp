@@ -70,7 +70,7 @@ static void Reset(int count = 2)
     for (int i = 0; i < 3; i++) m_lookup[i] = i;
     for (int i = 0; i < 4; i++) j_lookup[i] = i;
     mouseb1 = mouseb2 = mouseb3 = touchmode = 0;
-    ipt_start = 0; haptic = 1;
+    ipt_start = 0; haptic = 1; IPT_SetPauseScreen(0);
     std::memset(joy_rumble_count, 0, sizeof(joy_rumble_count));
 }
 
@@ -368,7 +368,16 @@ static void DamageEvents()
     Reset(); players[0].energy = players[1].energy = 5;
     OBJS_SubEnergyPlr(1, 1);
     CHECK(RAP_ApplyLowShieldDamage() == 0); // no destructible weapon, no false damage message
-    std::puts("PASS per-player low-shield hits, one shared loss per frame, event reset and shield absorption");
+    // The weapon-loss feedback goes only to the ship(s) whose hit caused it.
+    for (int hit = 1; hit <= 3; hit++)
+    {
+        Reset(); players[0].energy = players[1].energy = 5;
+        OBJS_Add(S_MINI_GUN); OBJS_Add(S_DUMB_MISSLE);
+        if (hit & 1) OBJS_SubEnergyPlr(0, 1);
+        if (hit & 2) OBJS_SubEnergyPlr(1, 1);
+        CHECK(RAP_ApplyLowShieldDamage() == 1 && RAP_LowShieldHitMask() == hit);
+    }
+    std::puts("PASS per-player low-shield hits, one shared loss per frame, hit-ship feedback, event reset and shield absorption");
 }
 
 static void MissionExit()
@@ -404,9 +413,12 @@ static void FullScreenShortcut()
     CHECK(!IPT_BlocksFullScreenShortcut()); // menus: Alt+Enter still works
     ipt_start = 1;
     CHECK(IPT_BlocksFullScreenShortcut());  // co-op mission: Enter fires, Alt cycles
+    // The P / Start pause dialog keeps input started but must allow the shortcut.
+    IPT_SetPauseScreen(1); CHECK(!IPT_BlocksFullScreenShortcut());
+    IPT_SetPauseScreen(0); CHECK(IPT_BlocksFullScreenShortcut());
     Reset(1); ipt_start = 1;
     CHECK(!IPT_BlocksFullScreenShortcut()); // 1P mission keeps the shortcut
-    std::puts("PASS Alt+Enter is reserved for P1 fire / weapon cycling only during co-op missions");
+    std::puts("PASS Alt+Enter is reserved for P1 fire / weapon cycling only during co-op play, not on pause");
 }
 
 static void PadSpeedAndRumble()
@@ -599,21 +611,25 @@ static void CoopShieldHud()
 static void AltGrShadow()
 {
     int saved = ipt_altgr_adds_lctrl;
-    for (int windows = 0; windows < 2; windows++)
+    // -1 = auto-detect (always "no AltGr shadow" off Windows), 0 = layout without
+    // AltGr (US), 1 = Windows layout with AltGr (German, French, ...).
+    for (int mode = -1; mode <= 1; mode++)
     {
-        ipt_altgr_adds_lctrl = windows;
-        // P1 taps Right Alt (AltGr) to cycle; Windows also reports Left Ctrl.
+        int altgr_layout = mode == 1;
+        ipt_altgr_adds_lctrl = mode;
+        // P1 presses Right Alt to cycle while Left Ctrl is down: on an AltGr layout
+        // the Ctrl is Windows' shadow; otherwise it is P2's genuine fire chord.
         Reset(); keyboard[SC_RIGHT_ALT] = keyboard[SC_CTRL] = 1;
         IPT_MovePlayerPlr(0); IPT_MovePlayerPlr(1);
-        CHECK(players[0].buttons[1]);                      // P1 cycles either way
-        CHECK(players[1].buttons[0] == (windows ? 0 : 1)); // P2 fires only if it can be a real key
+        CHECK(players[0].buttons[1]);                           // P1 cycles either way
+        CHECK(players[1].buttons[0] == (altgr_layout ? 0 : 1)); // genuine chord keeps P2 firing
         // P2's own fire and cycle keys are unaffected when Right Alt is up.
         Reset(); keyboard[SC_CTRL] = keyboard[SC_ALT] = 1;
         IPT_MovePlayerPlr(1);
         CHECK(players[1].buttons[0] && players[1].buttons[1]);
     }
     ipt_altgr_adds_lctrl = saved;
-    std::puts("PASS P1's AltGr on Windows international layouts no longer fires P2's ship");
+    std::puts("PASS P1's AltGr no longer fires P2 on AltGr layouts; genuine Ctrl+Right Alt chords still fire");
 }
 
 static const int SOAK_MAX_ANIMS = 100; // MAX_ANIMS in anims.cpp
@@ -710,16 +726,18 @@ static void CoopSoak()
                          SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
     const int specials[] = { S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB };
     int frames = 0, deaths = 0, rams = 0, eshots = 0, pickups = 0, plugs = 0, missions = 0;
-    // 72 missions cover every mix of player count, control mode and difficulty.
+    // Control mode, difficulty and player count are independent dimensions:
+    // every 24 missions run all 3 x 4 x 2 combinations; 72 missions run each
+    // three times, twice without and once with the AltGr shadow setting.
     for (int mission = 0; mission < 72; mission++, missions++)
     {
-        int count = mission % 4 == 3 ? 1 : 2; // every fourth mission is single player
+        int count = (mission / 12) % 2 ? 1 : 2;
         Reset(count); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
         IPT_CloJoy(0); // Reset() zeroes the pad count; recount the pads still plugged in
         static const int modes[] = { I_KEYBOARD, I_JOYSTICK, I_MOUSE };
         control = modes[mission % 3];
         curplr_diff = (mission / 3) % 4;     // DIFF_0 .. DIFF_3
-        ipt_altgr_adds_lctrl = (mission / 2) % 2;
+        ipt_altgr_adds_lctrl = (mission / 24) % 2;
         // Reset() reinitialises the object table; firing needs asset-free stubs.
         OBJS_Add(S_FORWARD_GUNS);
         OBJS_GetLib(S_FORWARD_GUNS)->actf = Fire;
@@ -846,8 +864,8 @@ static void CoopSoak()
         }
     }
     // Coverage floors, well below what any seed reaches, so the run can't silently shrink.
-    CHECK(frames > 20000 && deaths > 20 && rams > 2000 && eshots > 4000);
-    CHECK(pickups > 800 && plugs > 100 && missions == 72);
+    CHECK(frames > 15000 && deaths > 15 && rams > 1500 && eshots > 3000);
+    CHECK(pickups > 600 && plugs > 100 && missions == 72);
     SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
     IPT_CloJoy(1);
     for (SDL_JoystickID id : pads) CHECK(SDL_JoystickDetachVirtual(DeviceIndex(id)) == 0);

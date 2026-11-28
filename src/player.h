@@ -40,4 +40,5 @@ int RAP_LowestLivingEnergy(void);
 void RAP_UsePlayerWeapons(void);
 
 int RAP_ApplyLowShieldDamage(void);
+int RAP_LowShieldHitMask(void);
 void RAP_FlyPlayersOffscreen(void);

@@ -278,25 +278,39 @@ void RAP_UsePlayerWeapons(void)
     RAP_SyncPlayerGlobalsFrom(g_shot_owner);
 }
 
+static int low_shield_hit_mask;
+
+/* Players (bit per index) whose hits caused the last weapon loss. */
+int RAP_LowShieldHitMask(void)
+{
+    return low_shield_hit_mask;
+}
+
 /* Consume damage once per frame, even when no weapon-loss rule applies. */
 int RAP_ApplyLowShieldDamage(void)
 {
-    int living = 0, damaged = 0, all_low = 1;
+    int living = 0, damaged = 0, all_low = 1, mask = 0;
     for (int i = 0; i < num_players; i++)
     {
         if (players[i].alive && players[i].energy > 0)
         {
             living++;
             if (players[i].damage_pending)
+            {
                 damaged = 1;
+                mask |= 1 << i;
+            }
             if (players[i].energy > SHIELD_LOW)
                 all_low = 0;
         }
         players[i].damage_pending = 0;
     }
     if (living && damaged && all_low && !godmode && startendwave == -1
-        && OBJS_GetAmt(S_SUPER_SHIELD) < 1)
-        return OBJS_LoseObj();
+        && OBJS_GetAmt(S_SUPER_SHIELD) < 1 && OBJS_LoseObj())
+    {
+        low_shield_hit_mask = mask;
+        return 1;
+    }
     return 0;
 }
 

@@ -104,6 +104,7 @@ set(SOURCE_FILES
     src/mpucorea.cpp
     src/mpucorem.cpp
     src/assets_fetch.cpp
+    src/i_kbdlayout.cpp                      src/i_kbdlayout.h
     src/player.cpp
     include/miniz/miniz.c
                                              src/cards.h

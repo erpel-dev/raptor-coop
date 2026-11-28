@@ -32,6 +32,7 @@ void IPT_SampleButtonsPlr(int pidx);
 void IPT_End(void);
 void IPT_Init(void);
 int IPT_BlocksFullScreenShortcut(void);
+void IPT_SetPauseScreen(int open);
 int IPT_PlayerPadSlot(int pidx);
 
 typedef enum
