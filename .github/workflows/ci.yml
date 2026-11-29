@@ -90,6 +90,11 @@ jobs:
           bash ./gradlew --no-daemon externalNativeBuildDebug
           bash ./gradlew --no-daemon assembleDebug
           ls -l distribution/*/app/outputs/apk/debug/*.apk
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6, Node.js 24
+        with:
+          name: raptor-android-debug-apk
+          path: android/distribution/*/app/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
   packages:
     name: Verify release packages
