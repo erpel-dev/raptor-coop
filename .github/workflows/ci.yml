@@ -85,6 +85,9 @@ jobs:
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           cd android
+          # CMake configure copies SDL's Java classes into the project (Android
+          # Studio does it during sync), so build the native side first.
+          bash ./gradlew --no-daemon externalNativeBuildDebug
           bash ./gradlew --no-daemon assembleDebug
           ls -l distribution/*/app/outputs/apk/debug/*.apk
 
