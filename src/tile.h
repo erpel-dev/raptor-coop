@@ -6,6 +6,7 @@ extern int tileloopy;
 extern int tileyoff;
 extern int tilepos;
 extern int scroll_flag;
+extern int spark_delay, flare_delay;
 
 typedef struct 
 {

@@ -20,6 +20,9 @@
 #include "shots.h"
 #include "gfxapi.h"
 #include "rap.h"
+#include "statehash.h"
+#include "prefapi.h"
+#include "tile.h"
 
 extern int control_pause, k_Up, k_Down, k_Left, k_Right;
 extern int k_Fire, k_FireSp, k_ChangeSp, k_Mega, m_lookup[3];
@@ -700,6 +703,107 @@ static void SetPadState(SDL_GameController *pad)
         SDL_JoystickSetVirtualButton(j, b, Rand(5) == 0);
 }
 
+// A fixed simulation whose state digest must be the same constant on every
+// machine and compiler: LAN co-op needs x86 PCs and ARM phones to compute
+// exactly the same game. Keyboard and mouse input only, so the result doesn't
+// depend on SDL's controller handling.
+static const uint32_t GOLDEN_DIGEST = 0x389081f5u;
+
+static uint32_t RunDigestSimulation()
+{
+    ESHOT_LIB bolt = {};
+    bolt.num_frames = 4; bolt.speed = 4; bolt.hits = 3;
+    SHOT_LIB beam = {};
+    beam.type = S_FORWARD_LASER; beam.beam = S_LINE; beam.meffect = 1; beam.fplrx = beam.fplry = 1;
+    animlib[A_PLAYER_SHOOT].playerflag = 1;
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    SetupHudScreen();
+    unsigned seed = 2026;
+    auto R = [&](int n) { seed = seed * 1103515245u + 12345u; return (int)((seed >> 16) % (unsigned)n); };
+    const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_RIGHT_CTRL, SC_RIGHT_ALT, SC_ENTER,
+                         SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
+    uint32_t digest = 0;
+    for (int mission = 0; mission < 24; mission++)
+    {
+        int count = (mission / 6) % 2 ? 1 : 2;
+        Reset(count); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
+        control = mission % 2 ? I_MOUSE : I_KEYBOARD;
+        curplr_diff = (mission / 2) % 4;
+        wsrand(mission * 977 + 1);
+        RAP_ResetMissionState();                     // as Do_Game does
+        OBJS_Add(S_FORWARD_GUNS);
+        for (int t : { S_FORWARD_GUNS, S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB })
+            OBJS_GetLib(t)->actf = Fire;
+        for (int t = 0; t < 300; t++)
+        {
+            for (int k : keys) keyboard[k] = R(3) == 0;
+            cur_mx = R(320); cur_my = R(200); mouseb1 = R(3) == 0; mouseb2 = R(9) == 0;
+            for (int i = 0; i < num_players; i++) IPT_MovePlayerPlr(i);
+            RAP_UsePlayerWeapons();
+            if (R(40) == 0) OBJS_Add(R(2) ? S_DUMB_MISSLE : S_MINI_GUN);
+            if (R(3) == 0)
+            {
+                g_shot_owner = R(num_players);
+                SHOTS *s = SHOTS_Get();
+                if (s) { s->lib = &beam; beam.numframes = 3 + R(30); s->startx = players[s->owner].cx; s->starty = players[s->owner].cy; }
+            }
+            if (R(4) == 0) { animlib[A_PLAYER_SHOOT].numframes = 2 + R(20); ANIMS_StartPlayerAnim(A_PLAYER_SHOOT, 0, 0, R(num_players + 1) - 1); }
+            if (R(4) == 0)
+            {
+                ESHOT *e = ESHOT_Get();
+                if (e)
+                {
+                    e->lib = &bolt; e->type = ES_ATPLAYER; e->speed = 1;
+                    e->move.x = R(320); e->move.y = R(120);
+                    int ti = RAP_NearestPlayerTo(e->move.x, e->move.y);
+                    e->move.x2 = players[ti].cx; e->move.y2 = players[ti].cy;
+                    InitMobj(&e->move);
+                }
+            }
+            if (R(10) == 0)
+            {
+                SPRITE_SHIP enemy = {};
+                int target = R(num_players);
+                enemy.x = players[target].cx - 10 - R(20); enemy.x2 = enemy.x + 40;
+                enemy.y = players[target].cy - 10 - R(20); enemy.y2 = enemy.y + 40;
+                enemy.width = enemy.height = 8 + R(40); enemy.hits = 100;
+                ENEMY_RamPlayers(&enemy);
+            }
+            if (R(25) == 0) { int who = R(num_players); BONUS_Add(S_ENERGY, players[who].cx - MAP_LEFT + R(24) - 12, players[who].cy - 1); }
+            if (R(20) == 0) { int who = R(num_players); OBJS_AddEnergyPlr(who, MAX_SHIELD / 4); }
+            if (R(150) == 0 && OBJS_GetAmt(S_SUPER_SHIELD) < 1) { OBJS_GetLib(S_SUPER_SHIELD)->start_cnt = 10 + R(90); OBJS_Add(S_SUPER_SHIELD); }
+            if (t == 260) { startendwave = END_FLYOFF; IPT_PauseControl(1); }
+            if (t >= 260) RAP_FlyPlayersOffscreen();
+            ESHOT_Think(); BONUS_Think(); SHOTS_Think(); ANIMS_Think(); OBJS_Think();
+            RAP_ApplyLowShieldDamage();
+            for (int i = 0; i < num_players; i++)
+                if (players[i].alive && players[i].energy <= 0)
+                    players[i].alive = players[i].draw = 0;
+            if (num_players > 1) RAP_DisplayCoopShields();
+            for (int i = 0; i < 4; i++) wrand();          // the game draws randomness every frame too
+            digest = digest * 31u + RAP_StateHash();
+            if (RAP_LivingPlayerCount() == 0) break;
+        }
+        IPT_PauseControl(0);
+    }
+    SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
+    palette = saved_pal; displayscreen = saved_screen;
+    return digest;
+}
+
+static void SimulationDigest()
+{
+    uint32_t a = RunDigestSimulation(), b = RunDigestSimulation();
+    CHECK(a == b);                                           // reproducible in one process
+    if (GOLDEN_DIGEST)
+    {
+        if (a != GOLDEN_DIGEST)
+            std::fprintf(stderr, "state digest %08x, expected %08x\n", a, GOLDEN_DIGEST);
+        CHECK(a == GOLDEN_DIGEST);                           // and identical on every machine
+    }
+    std::printf("PASS the same simulation gives state digest %08x on this machine, as on every other\n", a);
+}
+
 // Random co-op sessions across every system that runs without assets. Each
 // frame mirrors the game loop's order, then checks invariants.
 static void CoopSoak()
@@ -726,6 +830,7 @@ static void CoopSoak()
                          SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
     const int specials[] = { S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB };
     int frames = 0, deaths = 0, rams = 0, eshots = 0, pickups = 0, plugs = 0, missions = 0;
+    uint32_t digest = 0;     // every frame's state hash, folded together
     // Control mode, difficulty and player count are independent dimensions:
     // every 24 missions run all 3 x 4 x 2 combinations; 72 missions run each
     // three times, twice without and once with the AltGr shadow setting.
@@ -853,6 +958,7 @@ static void CoopSoak()
                 }
             if (num_players > 1) RAP_DisplayCoopShields();
             CheckSoakInvariants();
+            digest = digest * 31u + RAP_StateHash();
             if (RAP_LivingPlayerCount() == 0) break;
         }
         IPT_PauseControl(0);
@@ -872,16 +978,23 @@ static void CoopSoak()
     SDL_Quit();
     palette = saved_pal; displayscreen = saved_screen; ipt_altgr_adds_lctrl = saved_altgr;
     std::printf("PASS soak: %d frames, %d missions, %d deaths, %d rams, %d enemy shots, "
-                "%d pickups, %d controller changes; all invariants held\n",
-                frames, missions, deaths, rams, eshots, pickups, plugs);
+                "%d pickups, %d controller changes; all invariants held (state digest %08x)\n",
+                frames, missions, deaths, rams, eshots, pickups, plugs, digest);
 }
+
+#include "lan_tests.inc"
 
 int main()
 {
     KeyboardAndMouse(); Controllers(); Replays(); Weapons(); Shields();
     ControllerRemoval(); LaserTargets(); HealthPickups(); DamageEvents(); MissionExit();
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
-    CoopShieldHud(); AltGrShadow(); CoopSoak();
-    std::puts("All 17 co-op regression groups passed");
+    CoopShieldHud(); AltGrShadow(); CoopSoak(); SimulationDigest();
+    RunLanTests();
+#ifdef _WIN32
+    std::puts("All 26 co-op and LAN regression groups passed");
+#else
+    std::puts("All 28 co-op and LAN regression groups passed");
+#endif
     return 0;
 }

@@ -45,6 +45,10 @@ static int fullscreen, aspect_ratio, txt_fullscreen, haptic, joy_ipt_MenuNew, co
 int keymoveup, keymovedown, keymoveleft, keymoveright, keyfire, keyspecial, keymega;
 static char soundfont[128];
 static char* sf;
+static int lan_mode, lan_port, lan_delay;
+static char lan_address_buf[64], lan_name_buf[32];
+static char *lan_address, *lan_name;
+static const char *lan_modes[] = { "Off", "Host", "Join" };
 
 txt_window_t* mainwindow;
 txt_window_t* infowindow;
@@ -199,6 +203,13 @@ void GetSetupSettings(void)
 	alsaclient = SE_INI_GetPreferenceLong("Setup", "alsa_output_client", 128);
 	alsaport = SE_INI_GetPreferenceLong("Setup", "alsa_output_port", 0);
 	sf = (char*)SE_INI_GetPreference("Setup", "SoundFont", soundfont, 127, "SoundFont.sf2");
+	lan_mode = SE_INI_GetPreferenceLong("Setup", "LanMode", 0);
+	if (lan_mode < 0 || lan_mode > 2)
+		lan_mode = 0;
+	lan_port = SE_INI_GetPreferenceLong("Setup", "LanPort", 7311);
+	lan_delay = SE_INI_GetPreferenceLong("Setup", "LanDelay", 1);
+	lan_address = (char*)SE_INI_GetPreference("Setup", "LanAddress", lan_address_buf, 63, "");
+	lan_name = (char*)SE_INI_GetPreference("Setup", "LanName", lan_name_buf, 31, "PILOT");
 	setup = SE_INI_GetPreferenceLong("Setup", "setup_menu", 1);
 
 	savemousebfire = mousebfire;
@@ -301,6 +312,15 @@ void SaveSettings(TXT_UNCAST_ARG(widget), void* user_data)
 	SE_INI_PutPreferenceLong("Setup", "alsa_output_client", alsaclient);           //Save Additional Feature alsa_output_client to SETUP.INI
 	SE_INI_PutPreferenceLong("Setup", "alsa_output_port", alsaport);               //Save Additional Feature alsa_output_port to SETUP.INI
 	SE_INI_PutPreference("Setup", "SoundFont", sf);                                //Save Additional Feature soundfont to SETUP.INI
+	if (lan_port <= 0 || lan_port > 65535)
+		lan_port = 7311;
+	if (lan_delay < 1 || lan_delay > 6)
+		lan_delay = 1;
+	SE_INI_PutPreferenceLong("Setup", "LanMode", lan_mode);                        //Save LAN co-op settings to SETUP.INI
+	SE_INI_PutPreference("Setup", "LanAddress", lan_address ? lan_address : "");
+	SE_INI_PutPreferenceLong("Setup", "LanPort", lan_port);
+	SE_INI_PutPreferenceLong("Setup", "LanDelay", lan_delay);
+	SE_INI_PutPreference("Setup", "LanName", lan_name ? lan_name : "PILOT");
 	SE_INI_PutPreferenceLong("Setup", "setup_menu", setup);                        //Save Additional Feature setup_menu to SETUP.INI
 
 	if (CardType)                                                               //Save Music Card to SETUP.INI
@@ -510,6 +530,11 @@ void AdditionalFeatures(TXT_UNCAST_ARG(widget), void* user_data)
 	txt_checkbox_t* hapticbox;
 	txt_checkbox_t* menunewbox;
 	txt_checkbox_t* coopbox;
+	txt_dropdown_list_t* lanmodebox;
+	txt_inputbox_t* lanaddressbox;
+	txt_inputbox_t* lannamebox;
+	txt_inputbox_t* lanportbox;
+	txt_inputbox_t* landelaybox;
 
 	fullscreenbox = TXT_NewCheckBox("Fullscreen", &fullscreen);
 	aspectratiobox = TXT_NewCheckBox("Aspect Ratio", &aspect_ratio);
@@ -526,6 +551,13 @@ void AdditionalFeatures(TXT_UNCAST_ARG(widget), void* user_data)
 	hapticbox = TXT_NewCheckBox("Haptic (Game Controller Rumble Support)", &haptic);
 	menunewbox = TXT_NewCheckBox("New Joystick Menu Input", &joy_ipt_MenuNew);
 	coopbox = TXT_NewCheckBox("Local Co-op (2 players same screen)", &coop_mode);
+	lan_address = stringduplicate(lan_address ? lan_address : "");
+	lan_name = stringduplicate(lan_name ? lan_name : "PILOT");
+	lanmodebox = TXT_NewDropdownList(&lan_mode, lan_modes, 3);
+	lanaddressbox = TXT_NewInputBox(&lan_address, 22);
+	lannamebox = TXT_NewInputBox(&lan_name, 15);
+	lanportbox = TXT_NewIntInputBox(&lan_port, 5);
+	landelaybox = TXT_NewIntInputBox(&lan_delay, 1);
 
 	sf = stringduplicate(sf);
 
@@ -576,6 +608,19 @@ void AdditionalFeatures(TXT_UNCAST_ARG(widget), void* user_data)
 	TXT_SetHelpLabel(hapticbox, "Select Haptic for Controller On / Off");
 	TXT_SetHelpLabel(menunewbox, "Select New Joystick Menu Input On / Off");
 	TXT_SetHelpLabel(coopbox, "Same-screen 2-player co-op (P2: pad 2 or WASD)");
+
+	TXT_AddWidgets(window, TXT_NewSeparator("LAN Co-op"),
+		TXT_NewHorizBox(TXT_NewLabel("Mode: "), lanmodebox, TXT_NewLabel("  Name: "), lannamebox, NULL),
+		TXT_NewConditional(&lan_mode, 2,
+			TXT_NewHorizBox(TXT_NewLabel("Host address (empty = search LAN): "), lanaddressbox, NULL)),
+		TXT_NewHorizBox(TXT_NewLabel("Port: "), lanportbox, TXT_NewLabel("  Input delay (frames 1-6): "), landelaybox, NULL),
+		NULL);
+
+	TXT_SetHelpLabel(lanmodebox, "Host: your PC runs the campaign. Join: play P2 in a host's game");
+	TXT_SetHelpLabel(lanaddressbox, "Host's IP address, e.g. 192.168.1.20 (leave empty to search)");
+	TXT_SetHelpLabel(lannamebox, "Your name, shown to the other player");
+	TXT_SetHelpLabel(lanportbox, "UDP port; the host's firewall must allow it (default 7311)");
+	TXT_SetHelpLabel(landelaybox, "Frames of input delay; raise only if play stutters (default 1)");
 
 	TXT_SetHelpLabel(close_button, " Press ESC to Abort");
 	TXT_SetHelpLabel(accept_button, " Press ENTER to Accept");

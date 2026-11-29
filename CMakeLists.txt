@@ -16,6 +16,13 @@ endif()
 
 option(BUILD_WITH_SETUP "Build project with setup" ON)
 
+# Plain char is signed on x86 and MSVC but unsigned on ARM (Android, Linux on
+# ARM). LAN co-op needs every PC to compute the same game, so make it signed
+# everywhere.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-fsigned-char)
+endif()
+
 if(ANDROID)
     include(FetchContent)
     FetchContent_Declare(
@@ -106,6 +113,11 @@ set(SOURCE_FILES
     src/assets_fetch.cpp
     src/i_kbdlayout.cpp                      src/i_kbdlayout.h
     src/player.cpp
+    src/statehash.cpp                        src/statehash.h
+    src/net.cpp                              src/net.h
+    src/netproto.cpp                         src/netproto.h
+    src/lockstep.cpp                         src/lockstep.h
+    src/netgame.cpp                          src/netgame.h
     include/miniz/miniz.c
                                              src/cards.h
                                              src/common.h
@@ -164,6 +176,7 @@ elseif(${CMAKE_SYSTEM_NAME} MATCHES "Windows")
     target_link_libraries(raptor
         winmm.lib
         urlmon.lib
+        ws2_32.lib
         textscreen
         SDL2::SDL2main
         SDL2::SDL2

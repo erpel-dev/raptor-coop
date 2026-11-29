@@ -12,12 +12,17 @@ permissions:
 
 jobs:
   regressions:
-    name: Linux tests (setup ${{ matrix.setup }})
-    runs-on: ubuntu-22.04
+    name: Linux ${{ matrix.arch }} tests (setup ${{ matrix.setup }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        setup: ['ON', 'OFF']
+        include:
+          - { os: ubuntu-22.04, arch: x86_64, setup: 'ON' }
+          - { os: ubuntu-22.04, arch: x86_64, setup: 'OFF' }
+          # ARM, like Android phones: proves the simulation (and its state
+          # digest) is the same as on x86, which LAN co-op depends on.
+          - { os: ubuntu-24.04-arm, arch: arm64, setup: 'ON' }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5, Node.js 24
       - name: Install dependencies
@@ -69,6 +74,22 @@ jobs:
           name: raptor-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5, Node.js 24
+      - name: Build debug APK
+        shell: bash
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          cd android
+          # CMake configure copies SDL's Java classes into the project (Android
+          # Studio does it during sync), so build the native side first.
+          bash ./gradlew --no-daemon externalNativeBuildDebug
+          bash ./gradlew --no-daemon assembleDebug
+          ls -l distribution/*/app/outputs/apk/debug/*.apk
 
   packages:
     name: Verify release packages

@@ -14,6 +14,7 @@ BONUS bons[MAX_BONUS];
 BONUS first_bonus, last_bonus;
 BONUS *free_bonus;
 static int energy_count;
+static int gcnt;                 // bonus animation step, restarts each mission
 static int glow[4];
 static int glow_lx, glow_ly;
 static int xpos[16] = {
@@ -35,6 +36,7 @@ BONUS_Clear(
     int loop;
     
     energy_count = 0;
+    gcnt = 0;
     
     first_bonus.prev = NULL;
     first_bonus.next = &last_bonus;
@@ -175,7 +177,6 @@ BONUS_Think(
 {
     int x, y, x2, y2;
     BONUS *cur;
-    static int gcnt;
     int pi, collector;
 
     for (cur = first_bonus.next; &last_bonus != cur; cur = cur->next)
