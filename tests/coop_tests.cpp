@@ -876,12 +876,19 @@ static void CoopSoak()
                 frames, missions, deaths, rams, eshots, pickups, plugs);
 }
 
+#include "lan_tests.inc"
+
 int main()
 {
     KeyboardAndMouse(); Controllers(); Replays(); Weapons(); Shields();
     ControllerRemoval(); LaserTargets(); HealthPickups(); DamageEvents(); MissionExit();
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
     CoopShieldHud(); AltGrShadow(); CoopSoak();
-    std::puts("All 17 co-op regression groups passed");
+    RunLanTests();
+#ifdef _WIN32
+    std::puts("All 22 co-op and LAN regression groups passed");
+#else
+    std::puts("All 24 co-op and LAN regression groups passed");
+#endif
     return 0;
 }

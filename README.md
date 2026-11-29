@@ -131,6 +131,45 @@ mission restores both ships using the surviving
 ship's shield level. The right shield bar shows P1 and the left shows P2. While the
 shared super-shield is active, it appears as a thinner blue bar on the outside of both.
 
+## LAN co-op (two PCs)
+Two PCs on the same network play co-op together. The **host** plays P1 and owns
+the campaign: pilot, hangar, store and saves. The **guest** plays P2 in every
+mission the host starts. Both PCs need the same Raptor version and the same game
+data files; a mismatch is refused with a message.
+
+Turn it on in Setup under **Additional Features > LAN Co-op** (Mode: Host or Join),
+or start Raptor from the command line:
+
+| Option | Meaning |
+| --- | --- |
+| `-host` | Host a LAN game |
+| `-join [address[:port]]` | Join a host; without an address, search the LAN |
+| `-port N` | UDP port (default 7311) |
+| `-netdelay N` | Input delay in game frames, 1 to 6 (default 1) |
+| `-name NAME` | Your name, shown to the other player |
+
+The same settings live in `SETUP.INI` under `[Setup]` as `LanMode` (0 off, 1 host,
+2 join), `LanAddress`, `LanPort`, `LanDelay` and `LanName`; command-line options win.
+
+- **Joining:** the host plays as usual. At each mission start it shows *Waiting for
+  player 2* with the address to join; Esc plays that mission alone. The guest goes
+  straight to a connecting screen and joins at the host's next mission start, then
+  waits there between missions.
+- **Controls:** each player uses their own PC's full single-player controls, so the
+  shared-keyboard limits of local co-op don't apply. A white tick above a shield
+  bar marks your own ship's side.
+- **In a mission:** P or Start pauses both PCs and either player resumes. Esc or
+  Back asks both players *Abort mission?*. Number keys pick the shared special
+  weapon on both PCs. F1 help and cheat keys are off.
+- **Network:** UDP port 7311 by default; the host's firewall must allow it. Play is
+  meant for a local network, not the internet. Each frame of input delay is about
+  43 ms; raise `LanDelay` only if play stutters on Wi-Fi.
+- **Problems:** if the connection drops or the two games ever disagree (they compare
+  a checksum of the game state twice a second), the mission ends on both PCs with a
+  message. The host keeps its campaign and the guest rejoins at the next mission.
+- **Not yet supported:** Android, more than two players, joining a mission already
+  running, and recording demos of LAN games.
+
 ## Build
 The project supports the compilers msvc, gcc and clang.  
 When you have installed git on your system you can clone the repository by type in `git clone https://github.com/erpel-dev/raptor-coop.git`.
@@ -249,6 +288,10 @@ The tests exercise input, virtual controller disconnect/reconnect, replay state,
 shared weapon actions, laser interception, health pickup fairness, per-player
 damage, shield regeneration and squad exits without GLB assets, a display or
 audio hardware.
+LAN co-op tests cover the packet format, the lockstep engine under packet loss,
+duplication and reordering, real UDP on loopback, and two processes playing a game
+against each other (pause, abort, desync, disconnect). The two-process tests need
+`fork()` and are skipped on Windows.
 
 ## CI and releases
 GitHub Actions builds Linux, Windows x64 and macOS on pushes and pull requests.

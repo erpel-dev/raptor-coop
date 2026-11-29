@@ -25,6 +25,8 @@
 #include "fileids.h"
 #include "winids.h"
 #include "player.h"
+#include "netgame.h"
+#include "netproto.h"
 
 #define HANGAR_MISSION   0
 #define HANGAR_SUPPLIES  1
@@ -1773,6 +1775,7 @@ WIN_MainLoop(
             break;
         }
         
+        NETG_HostPrepareMission();   // LAN host: bring player 2 into this mission
         WIN_LoadComp();
         RAP_LoadMap();
         retraceflag = 0;
@@ -1780,6 +1783,13 @@ WIN_MainLoop(
         abort_flag = Do_Game();
         
         retraceflag = 1;
+
+        if (NETG_EndReason())
+        {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "LAN CO-OP: %s", NETP_ReasonText(NETG_EndReason()));
+            WIN_Msg(msg);
+        }
         
         if (RAP_LivingPlayerCount() <= 0)
         {

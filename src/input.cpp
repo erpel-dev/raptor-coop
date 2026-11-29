@@ -12,6 +12,7 @@
 #include "joyapi.h"
 #include "player.h"
 #include "i_kbdlayout.h"
+#include "netgame.h"
 
 #define MAX_ADDX 10
 #define MAX_ADDY 8
@@ -366,7 +367,8 @@ IPT_BlocksFullScreenShortcut(
     void
 )
 {
-    return ipt_start && !ipt_pause_screen && num_players > 1;
+    // LAN players each have their own keyboard, so Enter isn't a shared key.
+    return ipt_start && !ipt_pause_screen && num_players > 1 && !NETG_Active();
 }
 
 void
@@ -411,6 +413,14 @@ IPT_RumblePlayer(
 {
     if (!haptic)
         return;
+
+    // LAN: only this PC's own ship, with single-player rules.
+    if (NETG_Active())
+    {
+        if (pidx == NETG_LocalPlayer() && control == I_JOYSTICK && IPT_JoyPadAttached(0))
+            IPT_RumblePad(0, level);
+        return;
+    }
 
     // Single player keeps the original rule: rumble only in gamepad mode.
     if (num_players == 1 && control != I_JOYSTICK)

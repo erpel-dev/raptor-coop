@@ -1550,10 +1550,12 @@ void I_BindVideoVariables(void)
 
 void I_GetMousePos(int *x, int *y)
 {
-    SDL_Rect viewport;
-    float sx, sy;
-    int rw, rh;
+    SDL_Rect viewport = { 0, 0, SCREENWIDTH, SCREENHEIGHT };
+    float sx = 1, sy = 1;
+    int rw = SCREENWIDTH, rh = SCREENHEIGHT;
     SDL_GetMouseState(x, y);
+    if (!renderer)
+        return;   // no window yet (or headless): nothing to scale against
     SDL_RenderGetViewport(renderer, &viewport);
     
     if (aspect_ratio_correct)

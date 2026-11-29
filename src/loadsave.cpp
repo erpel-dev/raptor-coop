@@ -1043,7 +1043,12 @@ RAP_WriteDefaultSetup(
 #endif //__ANDROID__
     INI_PutPreferenceLong("Setup", "Haptic", 1);                           
     INI_PutPreferenceLong("Setup", "joy_ipt_MenuNew", 0);
-    INI_PutPreferenceLong("Setup", "Coop", 0);         
+    INI_PutPreferenceLong("Setup", "Coop", 0);
+    INI_PutPreferenceLong("Setup", "LanMode", 0);
+    INI_PutPreference("Setup", "LanAddress", "");
+    INI_PutPreferenceLong("Setup", "LanPort", 7311);
+    INI_PutPreferenceLong("Setup", "LanDelay", 1);
+    INI_PutPreference("Setup", "LanName", "PILOT");         
 
 #if _WIN32 || __APPLE__
     INI_PutPreferenceLong("Setup", "sys_midi", 1);

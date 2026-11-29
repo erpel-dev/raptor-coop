@@ -35,6 +35,8 @@
 #include "entypes.h"
 #include "assets_fetch.h"
 #include "player.h"
+#include "netgame.h"
+#include "netproto.h"
 #include "shots.h"
 
 #ifdef BUILD_WITH_SETUP
@@ -566,6 +568,14 @@ RAP_DisplayCoopShields(
     RAP_DisplayBar(MAP_RIGHT + 10, 3, super, super_ramp);  // shared: 314-316
     RAP_DisplayBar(MAP_LEFT - 8, 4, e1, NULL);             // P2: 8-11
     RAP_DisplayBar(MAP_LEFT - 13, 3, super, super_ramp);   // shared: 3-5
+
+    // LAN: mark your own bar on rows 0 and 2, which the bars never use.
+    if (NETG_Active())
+    {
+        int x = NETG_LocalPlayer() == 0 ? MAP_RIGHT + 4 : MAP_LEFT - 8;
+        memset(&displayscreen[ylookup[0] + x], NETG_MarkerColor(), 4);
+        memset(&displayscreen[ylookup[2] + x], NETG_MarkerColor(), 4);
+    }
 }
 
 /***************************************************************************
@@ -903,7 +913,10 @@ Do_Game(
         // Co-op takes priority over recording; recording is disabled below.
         if (coop_enabled && demo_mode != DEMO_PLAYBACK)
             np = 2;
+        if (NETG_Active())
+            np = 2;      // LAN co-op: P1 = host, P2 = guest
         RAP_InitPlayers(np);
+        NETG_MissionBegin();
     }
     
     if (!demo_mode) 
@@ -933,7 +946,7 @@ Do_Game(
     
     if (demo_flag == DEMO_RECORD)
     {
-        if (num_players > 1 || coop_enabled)
+        if (num_players > 1 || coop_enabled || NETG_Active())
         {
             printf("DEMO RECORD disabled in co-op mode\n");
             demo_flag = 0;
@@ -959,12 +972,25 @@ Do_Game(
                 IPT_MovePlayerPlr(pi);
         }
         #else
-        for (pi = 0; pi < num_players; pi++)
-            IPT_MovePlayerPlr(pi);
+        if (NETG_Active())
+        {
+            // LAN: local input goes out, both ships' records come back in step.
+            if (NETG_FrameInput())
+            {
+                plr.score = start_score;
+                rval = 1;
+                break;
+            }
+        }
+        else
+        {
+            for (pi = 0; pi < num_players; pi++)
+                IPT_MovePlayerPlr(pi);
+        }
         #endif //__ANDROID__
         
         RAP_SyncPlayerGlobalsFrom(RAP_FirstLivingPlayer());
-        if (KBD_IsKey(SC_F1))                                                                   
+        if (KBD_IsKey(SC_F1) && !NETG_Active())  // help would stall the other PC
         {
             SWD_SetClearFlag(0);
             IPT_End();
@@ -985,7 +1011,9 @@ Do_Game(
             b3_flag = 0;
         }
         
-        if (KBD_IsKey(SC_P) || JOY_IsKey(JOYSTART))
+        if (NETG_Active() && (KBD_IsKey(SC_P) || JOY_IsKey(JOYSTART)))
+            NETG_QueueEvent(NE_PAUSE, 0);   // both PCs pause on the same frame
+        else if (KBD_IsKey(SC_P) || JOY_IsKey(JOYSTART))
         {
             while (IMS_IsAck())
             {
@@ -1009,7 +1037,7 @@ Do_Game(
             b3_flag = 0;
         }
         
-        if (KBD_IsKey(SC_F8) && godmode)
+        if (KBD_IsKey(SC_F8) && godmode && !NETG_Active())
         {
             while (IMS_IsAck())
             {
@@ -1029,57 +1057,33 @@ Do_Game(
             }
         }
         
-        switch (KBD_LASTSCAN)
         {
-        case SC_NONE:
-            break;
-        
-        case 1:
-            break;
-        
-        case SC_1:
-            OBJS_MakeSpecial(S_DUMB_MISSLE);
-            break;
-        
-        case SC_2:
-            OBJS_MakeSpecial(S_MINI_GUN);
-            break;
-        
-        case SC_3:
-            OBJS_MakeSpecial(S_TURRET);
-            break;
-        
-        case SC_4:
-            OBJS_MakeSpecial(S_MISSLE_PODS);
-            break;
-        
-        case SC_5:
-            OBJS_MakeSpecial(S_AIR_MISSLE);
-            break;
-        
-        case SC_6:
-            OBJS_MakeSpecial(S_GRD_MISSLE);
-            break;
-        
-        case SC_7:
-            OBJS_MakeSpecial(S_BOMB);
-            break;
-        
-        case SC_8:
-            OBJS_MakeSpecial(S_ENERGY_GRAB);
-            break;
-        
-        case SC_9:
-            OBJS_MakeSpecial(S_PULSE_CANNON);
-            break;
-        
-        case SC_0:
-            OBJS_MakeSpecial(S_DEATH_RAY);
-            break;
-        
-        case SC_MINUS:
-            OBJS_MakeSpecial(S_FORWARD_LASER);
-            break;
+            int special = -1;
+            switch (KBD_LASTSCAN)
+            {
+            case SC_1:     special = S_DUMB_MISSLE;   break;
+            case SC_2:     special = S_MINI_GUN;      break;
+            case SC_3:     special = S_TURRET;        break;
+            case SC_4:     special = S_MISSLE_PODS;   break;
+            case SC_5:     special = S_AIR_MISSLE;    break;
+            case SC_6:     special = S_GRD_MISSLE;    break;
+            case SC_7:     special = S_BOMB;          break;
+            case SC_8:     special = S_ENERGY_GRAB;   break;
+            case SC_9:     special = S_PULSE_CANNON;  break;
+            case SC_0:     special = S_DEATH_RAY;     break;
+            case SC_MINUS: special = S_FORWARD_LASER; break;
+            default:       break;
+            }
+            if (special >= 0)
+            {
+                if (NETG_Active())
+                {
+                    NETG_QueueEvent(NE_SPECIAL, special);  // shared weapon: switch on both PCs
+                    KBD_LASTSCAN = SC_NONE;
+                }
+                else
+                    OBJS_MakeSpecial(special);
+            }
         }
         
         RAP_UsePlayerWeapons();
@@ -1169,6 +1173,13 @@ Do_Game(
         }
         
         RAP_DisplayStats();
+
+        if (NETG_FrameEnd())
+        {
+            plr.score = start_score;
+            rval = 1;
+            break;
+        }
         
         while (GFX_GetFrameCount() - local_cnt < 3)
         {
@@ -1194,7 +1205,7 @@ Do_Game(
             retraceflag = 0;
         }
         
-        if (reg_flag && KBD_Key(SC_BACKSPACE))
+        if (reg_flag && KBD_Key(SC_BACKSPACE) && !NETG_Active())
         {
             OBJS_Add(S_DEATH_RAY);
             OBJS_Add(S_ENERGY);
@@ -1209,7 +1220,9 @@ Do_Game(
             GFX_FadeIn(gpal, 64);
         }
         
-        if (KBD_Key(SC_X) && KBD_Key(SC_ALT))
+        if (NETG_Active() && ((KBD_Key(SC_X) && KBD_Key(SC_ALT)) || KBD_IsKey(SC_ESC) || JOY_IsKey(JOYBACK)))
+            NETG_QueueEvent(NE_PAUSE, 1);   // "abort mission?" on both PCs
+        else if (KBD_Key(SC_X) && KBD_Key(SC_ALT))
         {
             RAP_ClearSides();
             SWD_SetClearFlag(0);
@@ -1371,7 +1384,10 @@ main(
     else
         godmode = 0;
 
-    if (argv[1])
+    if (NETG_ParseArgs(argc, argv))
+        printf("LAN co-op: %s\n", netg_mode == NETG_HOST ? "host" : netg_mode == NETG_GUEST ? "join" : "off");
+
+    if (argv[1] && argv[1][0] != '-')
     {
         if (!strcmp(argv[1], "REC"))
         {
@@ -1466,6 +1482,9 @@ main(
     
     VIDEO_LoadPrefs();
     IPT_LoadPrefs();
+    NETG_LoadPrefs();
+    if (netg_mode != NETG_OFF)
+        demo_flag = DEMO_OFF;    // demos record one player; LAN needs both
     
     switch (control)
     {
@@ -1582,6 +1601,9 @@ main(
     SHADOW_MakeShades();
     
     RAP_ClearPlayer();
+
+    if (netg_mode == NETG_GUEST)
+        NETG_GuestMain();        // player 2 skips the menus; never returns
     
     if (!godmode)
         INTRO_Credits();
