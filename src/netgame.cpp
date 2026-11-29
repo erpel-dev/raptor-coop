@@ -27,6 +27,18 @@
 #include "netproto.h"
 #include "lockstep.h"
 #include "statehash.h"
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
+
+/* On-screen key names: phones have Back and touch instead of Esc and keys. */
+#ifdef __ANDROID__
+#define KEY_ESC   "BACK"
+#define KEY_ANY   "TAP"
+#else
+#define KEY_ESC   "ESC"
+#define KEY_ANY   "PRESS A KEY"
+#endif
 
 int netg_mode = NETG_OFF;
 int netg_port = NETP_DEFAULT_PORT;
@@ -150,9 +162,6 @@ NETG_ParseArgs(
     }
     if (netg_delay < 1) netg_delay = 1;
     if (netg_delay > LS_MAX_DELAY) netg_delay = LS_MAX_DELAY;
-#ifdef __ANDROID__
-    netg_mode = NETG_OFF;    // the Android frame loop has its own input path
-#endif
     return args_given;
 }
 
@@ -177,9 +186,6 @@ NETG_LoadPrefs(
     if (netg_delay > LS_MAX_DELAY) netg_delay = LS_MAX_DELAY;
     INI_GetPreference("Setup", "LanName", buf, sizeof(buf), "PILOT");
     copy_name(netg_name, buf);
-#ifdef __ANDROID__
-    netg_mode = NETG_OFF;
-#endif
 }
 
 /* ======================================================================== */
@@ -254,6 +260,32 @@ game_data_crc(
 /* ======================================================================== */
 /* Transport                                                                 */
 
+/* Android: hold a Wi-Fi multicast lock while LAN co-op is in use (see
+ * RaptorSDL2Activity.setLanMulticast). No-op elsewhere. */
+static void
+lan_multicast(
+    int on
+)
+{
+#ifdef __ANDROID__
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    jobject activity = (jobject)SDL_AndroidGetActivity();
+    if (!env || !activity)
+        return;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID mid = cls ? env->GetStaticMethodID(cls, "setLanMulticast", "(Z)V") : NULL;
+    if (mid)
+        env->CallStaticVoidMethod(cls, mid, (jboolean)(on ? JNI_TRUE : JNI_FALSE));
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    if (cls)
+        env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+#else
+    (void)on;
+#endif
+}
+
 static int
 open_socket(
     void
@@ -268,6 +300,7 @@ open_socket(
         return 0;
     if (!data_crc)
         data_crc = game_data_crc() | 1;   // never 0
+    lan_multicast(1);
     atexit(NETG_Shutdown);
     return 1;
 }
@@ -367,6 +400,7 @@ NETG_Shutdown(
     sock = NET_INVALID_SOCKET;
     have_peer = 0;
     active = 0;
+    lan_multicast(0);
 }
 
 /* ======================================================================== */
@@ -456,7 +490,7 @@ message_and_wait(
     uint32_t t = now_ms();
     while (now_ms() - t < 60000)
     {
-        show_screen(l1, l2, NULL, "PRESS ANY KEY");
+        show_screen(l1, l2, NULL, KEY_ANY);
         if (IMS_IsAck() || esc_pressed())
             break;
     }
@@ -681,7 +715,7 @@ NETG_HostPrepareMission(
 
         char who[64];
         snprintf(who, sizeof(who), "PLAYER 2: %s", have_peer ? peer_name : "NOT CONNECTED");
-        show_screen("WAITING FOR PLAYER 2", addr_line, who, "ESC = PLAY THIS MISSION ALONE");
+        show_screen("WAITING FOR PLAYER 2", addr_line, who, KEY_ESC " = PLAY THIS MISSION ALONE");
         if (esc_pressed())
         {
             wait_key_release();
@@ -826,7 +860,7 @@ NETG_GuestMain(
         if (connected)
         {
             snprintf(line2, sizeof(line2), "CONNECTED TO %s", peer_name);
-            show_screen(line2, "WAITING FOR THE HOST TO START A MISSION", result[0] ? result : NULL, "ESC = QUIT");
+            show_screen(line2, "WAITING FOR THE HOST TO START A MISSION", result[0] ? result : NULL, KEY_ESC " = QUIT");
         }
         else
         {
@@ -834,7 +868,7 @@ NETG_GuestMain(
                 snprintf(line2, sizeof(line2), "SEARCHING THE LAN ON PORT %d", netg_port);
             else
                 snprintf(line2, sizeof(line2), "CONNECTING TO %s", netg_address);
-            show_screen(line2, "THE HOST JOINS YOU AT ITS NEXT MISSION START", result[0] ? result : NULL, "ESC = QUIT");
+            show_screen(line2, "THE HOST JOINS YOU AT ITS NEXT MISSION START", result[0] ? result : NULL, KEY_ESC " = QUIT");
         }
         if (esc_pressed())
         {
@@ -907,7 +941,8 @@ NETG_QueueEvent(
  * The real ship follows `delay` frames later, when the record comes due. */
 static void
 sample_local(
-    NETP_REC *rec
+    NETP_REC *rec,
+    int sample
 )
 {
     int me = NETG_LocalPlayer();
@@ -923,12 +958,17 @@ sample_local(
     shadow.alive = real->alive;
     shadow.energy = real->energy;
 
-    players[0] = shadow;
-    num_players = 1;
-    IPT_MovePlayerPlr(0);
-    shadow = players[0];
-    players[0] = saved;
-    num_players = saved_np;
+    if (sample)
+    {
+        players[0] = shadow;
+        num_players = 1;
+        IPT_MovePlayerPlr(0);
+        shadow = players[0];
+        players[0] = saved;
+        num_players = saved_np;
+    }
+    else
+        memset(shadow.buttons, 0, sizeof(shadow.buttons));   // a frame without input
 
     player_rec(&shadow, rec);
     rec->event = (uint8_t)queued_event;
@@ -1065,9 +1105,15 @@ pause_loop(
     NET_ADDR from;
 
     if (prompt)
+#ifdef __ANDROID__
+        snprintf(text, sizeof(text), "ABORT MISSION?  BACK = YES   TAP = NO");
+    else
+        snprintf(text, sizeof(text), "PAUSED BY PLAYER %d - TAP TO GO ON", initiator + 1);
+#else
         snprintf(text, sizeof(text), "ABORT MISSION?  ESC = YES   OTHER KEY = NO");
     else
         snprintf(text, sizeof(text), "PAUSED BY PLAYER %d - PRESS A KEY", initiator + 1);
+#endif
     KBD_Clear();
 
     for (;;)
@@ -1145,7 +1191,7 @@ pause_loop(
 
 int
 NETG_FrameInput(
-    void
+    int sample
 )
 {
     NETP_REC rec, r[2];
@@ -1155,7 +1201,7 @@ NETG_FrameInput(
     if (!active)
         return 0;
 
-    sample_local(&rec);
+    sample_local(&rec, sample);
     LS_Submit(&ls, &rec);
     send_input();
 
@@ -1169,7 +1215,7 @@ NETG_FrameInput(
             send_input();
         if (now_ms() - start > STALL_BANNER_MS)
         {
-            show_banner("WAITING FOR THE OTHER PLAYER - ESC = LEAVE");
+            show_banner("WAITING FOR THE OTHER PLAYER - " KEY_ESC " = LEAVE");
             if (esc_pressed())
                 return fail(NR_QUIT);
         }

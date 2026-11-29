@@ -37,7 +37,9 @@ void NETG_GuestMain(void);
 
 /* Do_Game hooks. */
 void NETG_MissionBegin(void);           // after RAP_InitPlayers(2)
-int NETG_FrameInput(void);              // replaces local input; 1 = end the mission
+/* Replaces local input; sample = 0 sends a frame without input (Android
+ * resize frames). 1 = end the mission. */
+int NETG_FrameInput(int sample);
 void NETG_QueueEvent(int event, int arg);
 int NETG_FrameEnd(void);                // after the frame's logic; 1 = end the mission
 void NETG_MissionEnd(void);

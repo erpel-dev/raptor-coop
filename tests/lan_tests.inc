@@ -24,7 +24,6 @@ void NETG_TestDetach(void);
 void NETG_TestApplyRec(int p, const NETP_REC *r);
 uint32_t NETG_TestDataCrc(void);
 extern int wRandSeed;
-void wsrand(int seed);
 
 // ---------------------------------------------------------------------------
 
@@ -543,7 +542,7 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
             break;                                            // just goes silent
 
         int sweapon_before = plr.sweapon;
-        if (NETG_FrameInput())
+        if (NETG_FrameInput(1))
         {
             res->ended = 1;
             break;

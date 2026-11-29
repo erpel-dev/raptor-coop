@@ -965,29 +965,27 @@ Do_Game(
     {
         num_shadows = num_gshadows = 0;
         
-        #ifdef __ANDROID__
-        if (!I_GetNeedResize(true))
         {
-            for (pi = 0; pi < num_players; pi++)
-                IPT_MovePlayerPlr(pi);
-        }
-        #else
-        if (NETG_Active())
-        {
-            // LAN: local input goes out, both ships' records come back in step.
-            if (NETG_FrameInput())
+            int sample_input = 1;
+            #ifdef __ANDROID__
+            sample_input = !I_GetNeedResize(true);   // a resize frame carries no input
+            #endif //__ANDROID__
+            if (NETG_Active())
             {
-                plr.score = start_score;
-                rval = 1;
-                break;
+                // LAN: local input goes out, both ships' records come back in step.
+                if (NETG_FrameInput(sample_input))
+                {
+                    plr.score = start_score;
+                    rval = 1;
+                    break;
+                }
+            }
+            else if (sample_input)
+            {
+                for (pi = 0; pi < num_players; pi++)
+                    IPT_MovePlayerPlr(pi);
             }
         }
-        else
-        {
-            for (pi = 0; pi < num_players; pi++)
-                IPT_MovePlayerPlr(pi);
-        }
-        #endif //__ANDROID__
         
         RAP_SyncPlayerGlobalsFrom(RAP_FirstLivingPlayer());
         if (KBD_IsKey(SC_F1) && !NETG_Active())  // help would stall the other PC

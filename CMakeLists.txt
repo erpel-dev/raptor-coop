@@ -16,6 +16,13 @@ endif()
 
 option(BUILD_WITH_SETUP "Build project with setup" ON)
 
+# Plain char is signed on x86 and MSVC but unsigned on ARM (Android, Linux on
+# ARM). LAN co-op needs every PC to compute the same game, so make it signed
+# everywhere.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-fsigned-char)
+endif()
+
 if(ANDROID)
     include(FetchContent)
     FetchContent_Declare(

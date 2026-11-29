@@ -165,6 +165,7 @@ extern FLATS *flatlib[4];
 extern PLAYEROBJ plr;
 
 int wrand(void);
+void wsrand(int seed);
 
 void InitMobj(MOVEOBJ *cur);
 void MoveMobj(MOVEOBJ *cur);
