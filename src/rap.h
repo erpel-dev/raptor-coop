@@ -41,6 +41,7 @@ extern int o_gun3[8];
 extern int playerpic;
 extern int player_cx, player_cy;
 extern int startfadeflag;
+extern int fadecnt;
 extern int startendwave;
 extern int gl_cnt;
 extern int g_oldsuper, g_oldshield;
@@ -165,6 +166,9 @@ extern FLATS *flatlib[4];
 extern PLAYEROBJ plr;
 
 int wrand(void);
+void RAP_ResetMissionState(void);
+void RAP_PaletteStuff(void);
+extern char gpal[768];
 void wsrand(int seed);
 
 void InitMobj(MOVEOBJ *cur);

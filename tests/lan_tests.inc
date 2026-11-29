@@ -23,6 +23,8 @@ const LOCKSTEP *NETG_TestLockstep(void);
 void NETG_TestDetach(void);
 void NETG_TestApplyRec(int p, const NETP_REC *r);
 uint32_t NETG_TestDataCrc(void);
+void NETG_TestSettings(int *mode, char *address, int *port, int *delay, char *name);
+void NETG_TestResetSettings(void);
 extern int wRandSeed;
 
 // ---------------------------------------------------------------------------
@@ -377,6 +379,30 @@ static void StartRoundTrip()
     CHECK(!NETG_TestApplyStart(&bad));
     bad = wire.u.start; bad.objs[0].type = 200;
     CHECK(!NETG_TestApplyStart(&bad) && OBJS_GetAmt(S_MINI_GUN) > 0);
+    bad = wire.u.start; bad.sweapon = -2;
+    CHECK(!NETG_TestApplyStart(&bad));
+    bad = wire.u.start; bad.sweapon = S_LAST_OBJECT;
+    CHECK(!NETG_TestApplyStart(&bad));
+
+    // A fresh pilot has no special weapon (-1): it stays -1 and nothing is indexed with it.
+    Reset(1); OBJS_Clear();
+    OBJS_Add(S_FORWARD_GUNS); OBJS_Add(S_ENERGY);
+    plr.sweapon = -1;
+    NETG_TestBuildStart(&m);
+    CHECK(m.u.start.sweapon == -1);
+    CHECK(NETP_Decode(buf, NETP_Encode(&m, buf, sizeof(buf)), &wire));
+    OBJS_Clear(); std::memset(&plr, 0, sizeof(plr));
+    CHECK(NETG_TestApplyStart(&wire.u.start) && plr.sweapon == -1);
+
+    // A selection that isn't an equipped special weapon is settled the same way on both PCs.
+    Reset(1); OBJS_Clear();
+    OBJS_Add(S_FORWARD_GUNS); OBJS_Add(S_ENERGY); OBJS_Add(S_MINI_GUN);
+    plr.sweapon = S_ENERGY;
+    NETG_TestBuildStart(&m);
+    CHECK(plr.sweapon == S_MINI_GUN && m.u.start.sweapon == S_MINI_GUN);
+    CHECK(NETP_Decode(buf, NETP_Encode(&m, buf, sizeof(buf)), &wire));
+    OBJS_Clear(); std::memset(&plr, 0, sizeof(plr));
+    CHECK(NETG_TestApplyStart(&wire.u.start) && plr.sweapon == S_MINI_GUN);
     std::puts("PASS the mission start gives the guest the host's exact campaign state and inventory order");
 }
 
@@ -456,7 +482,7 @@ static void LanInputRules()
 // Two real processes play a game against each other through the LAN module.
 
 #ifndef _WIN32
-enum LanScenario { LAN_PLAY, LAN_PAUSE, LAN_ABORT, LAN_DESYNC, LAN_QUIT, LAN_VANISH };
+enum LanScenario { LAN_PLAY, LAN_PAUSE, LAN_ABORT, LAN_PAUSE_ABORT, LAN_DESYNC, LAN_QUIT, LAN_VANISH };
 
 static const int LAN_FRAMES = 640;
 
@@ -488,7 +514,7 @@ static int LanPauseInput()
     // Only one PC answers; the other must follow it.
     if (lan_scenario == LAN_PAUSE)
         return lan_role == NETG_GUEST ? 1 : 0;
-    if (lan_scenario == LAN_ABORT)
+    if (lan_scenario == LAN_ABORT || lan_scenario == LAN_PAUSE_ABORT)
         return lan_role == NETG_HOST ? 2 : 0;
     return 1;
 }
@@ -504,7 +530,15 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
     OBJS_Add(S_DUMB_MISSLE); OBJS_Add(S_MINI_GUN);
     ESHOT_LIB bolt = {};
     bolt.num_frames = 4; bolt.speed = 4; bolt.hits = 3;
+    std::memcpy(gpal, palette, sizeof(gpal));
+    if (role == NETG_HOST)
+    {
+        // The host already flew a wave alone; the guest process is fresh.
+        gl_cnt = 4321; think_cnt = 7; objuse_flag = 1;
+        for (int i = 0; i < 3; i++) RAP_PaletteStuff();
+    }
     wsrand(1234);
+    RAP_ResetMissionState();                                  // as Do_Game does
 
     netg_headless = 1;
     netg_test_timeout_ms = scenario == LAN_VANISH ? 1500 : 4000;
@@ -532,6 +566,8 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
             NETG_QueueEvent(NE_PAUSE, 0);
         if (scenario == LAN_ABORT && role == NETG_GUEST && t == 300)
             NETG_QueueEvent(NE_PAUSE, 1);
+        if (scenario == LAN_PAUSE_ABORT && t == 300)          // same frame: host pauses, guest asks to abort
+            NETG_QueueEvent(NE_PAUSE, role == NETG_GUEST ? 1 : 0);
         if (role == NETG_GUEST && t == 200 && scenario == LAN_QUIT)
         {
             netg_test_drop = 0;
@@ -561,6 +597,7 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
         }
         RAP_SyncPlayerGlobalsFrom(RAP_FirstLivingPlayer());
         RAP_UsePlayerWeapons();
+        gl_cnt++;
 
         // World events, identical on both PCs because the state is identical.
         if (Rand(4) == 0)
@@ -602,6 +639,7 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
             if (players[i].alive && players[i].energy <= 0)
                 players[i].alive = players[i].draw = 0;
         RAP_DisplayCoopShields();
+        RAP_PaletteStuff();
         if (scenario == LAN_DESYNC && role == NETG_GUEST && t == 150)
             wrand();                                          // a planted divergence
         res->hashes[res->frames++] = RAP_StateHash();
@@ -802,6 +840,11 @@ static void LanTwoProcess()
     CHECK(lan_host.ended && lan_guest.ended && lan_host.reason == 0 && lan_guest.reason == 0);
     CHECK(lan_host.frames == lan_guest.frames && lan_host.frames > 300 && lan_host.frames < 310);
 
+    // Pause and abort request on the same frame: the abort prompt wins, so Esc aborts.
+    RunLanPair(LAN_PAUSE_ABORT, &lan_host, &lan_guest);
+    CHECK(lan_host.ended && lan_guest.ended && lan_host.reason == 0 && lan_guest.reason == 0);
+    CHECK(lan_host.frames == lan_guest.frames && lan_host.frames > 300 && lan_host.frames < 310);
+
     // A planted divergence is caught at the next hash exchange, on both PCs.
     RunLanPair(LAN_DESYNC, &lan_host, &lan_guest);
     CHECK(lan_host.ended && lan_guest.ended);
@@ -823,6 +866,147 @@ static void LanTwoProcess()
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Each command-line option overrides only its own SETUP.INI setting.
+
+static void LanSettings()
+{
+    const char *ini = "lan_settings_test.ini";
+    FILE *f = std::fopen(ini, "w");
+    CHECK(f != NULL);
+    std::fputs("[Setup]\nLanMode=1\nLanAddress=10.0.0.9\nLanPort=7400\nLanDelay=3\nLanName=BOB\n", f);
+    std::fclose(f);
+    CHECK(INI_InitPreference(ini));
+
+    int mode, port, delay;
+    char address[64], name[64];
+    auto Launch = [&](std::vector<const char *> args) {
+        std::vector<char *> argv = { (char *)"raptor" };
+        for (const char *a : args) argv.push_back((char *)a);
+        NETG_TestResetSettings();
+        NETG_ParseArgs((int)argv.size(), argv.data());
+        NETG_LoadPrefs();
+        NETG_TestSettings(&mode, address, &port, &delay, name);
+    };
+
+    Launch({});
+    CHECK(mode == NETG_HOST && !std::strcmp(address, "10.0.0.9") && port == 7400 && delay == 3 && !std::strcmp(name, "BOB"));
+    Launch({ "-name", "Alice" });                              // keeps the saved host mode
+    CHECK(mode == NETG_HOST && port == 7400 && delay == 3 && !std::strcmp(name, "Alice"));
+    Launch({ "-join", "192.168.1.2" });                        // keeps the saved port
+    CHECK(mode == NETG_GUEST && !std::strcmp(address, "192.168.1.2") && port == 7400 && delay == 3 && !std::strcmp(name, "BOB"));
+    Launch({ "-join" });                                       // search the LAN instead of the saved address
+    CHECK(mode == NETG_GUEST && address[0] == 0 && port == 7400);
+    Launch({ "-port", "99999" });                              // an invalid value overrides nothing
+    CHECK(mode == NETG_HOST && port == 7400);
+    Launch({ "-host", "-port", "7500", "-netdelay", "9" });
+    CHECK(mode == NETG_HOST && port == 7500 && delay == LS_MAX_DELAY && !std::strcmp(address, "10.0.0.9"));
+
+    std::remove(ini);
+    INI_InitPreference("no_such_setup_file.ini");
+    NETG_TestResetSettings();
+    std::puts("PASS each LAN command-line option overrides only its own saved setting");
+}
+
+// ---------------------------------------------------------------------------
+// Counters a mission's simulation uses restart with every mission, so a guest
+// that just joined runs the same game as a host that already flew a wave.
+
+static void MissionStateReset()
+{
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    auto Played = [&]() {                                        // what an earlier solo wave leaves behind
+        gl_cnt = 4321; think_cnt = 7; objuse_flag = 1; spark_delay = 2; flare_delay = 3;
+        startfadeflag = 1; fadecnt = 5;
+        for (int i = 0; i < 3; i++) RAP_PaletteStuff();
+        BONUS_Think();
+    };
+    auto Mission = [&](bool played, bool reset) {
+        std::vector<uint32_t> hashes;
+        Reset(2); SetupHudScreen();                              // (the test Reset() zeroes a few counters itself)
+        std::memcpy(gpal, palette, sizeof(gpal));
+        if (played)
+            Played();
+        SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear();
+        OBJS_Add(S_FORWARD_GUNS);
+        curplr_diff = DIFF_0;
+        wsrand(4096);
+        if (reset)
+            RAP_ResetMissionState();
+        for (int t = 0; t < 200; t++)
+        {
+            gl_cnt++;
+            if (t % 9 == 0)
+                BONUS_Add(S_ENERGY, 60 + (t * 7) % 160, 10);
+            if (t % 5 == 0)
+                for (int i = 0; i < 2; i++)
+                    players[i].energy -= 3;                      // something for the shields to recharge
+            BONUS_Think(); OBJS_Think();
+            RAP_PaletteStuff();                                  // draws random numbers on its own phase
+            hashes.push_back(RAP_StateHash());
+        }
+        return hashes;
+    };
+
+    std::vector<uint32_t> fresh = Mission(false, true);
+    std::vector<uint32_t> later = Mission(true, true);
+    CHECK(fresh == later);
+    CHECK(spark_delay == 0 && flare_delay == 0 && startfadeflag == 0 && fadecnt == 0);
+    CHECK(Mission(true, false) != fresh);                        // the counters really matter
+
+    BONUS_Clear(); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear();
+    palette = saved_pal; displayscreen = saved_screen;
+    std::puts("PASS every mission starts its simulation counters afresh, whatever ran before");
+}
+
+// ---------------------------------------------------------------------------
+// The host keeps sending the mission start until it hears a confirmation; a
+// guest already in the mission must confirm again, or both wait forever.
+
+static void LanStartReconfirm()
+{
+    NET_SOCKET g = NET_Open(0), h = NET_Open(0);
+    CHECK(g != NET_INVALID_SOCKET && h != NET_INVALID_SOCKET);
+    NET_ADDR to_h = { 0x7F000001u, (uint16_t)NET_LocalPort(h) }, to_g = { 0x7F000001u, (uint16_t)NET_LocalPort(g) };
+    Reset(2);
+    netg_headless = 1; netg_test_timeout_ms = 400;
+    NETG_TestAttach(g, &to_h, 0x77, 5, NETG_GUEST);
+    NETG_MissionBegin();
+
+    uint8_t buf[NETP_MAX_PACKET];
+    for (uint32_t mission : { 4u, 5u })                          // a stale start, then this mission's
+    {
+        NETP_MSG m;
+        std::memset(&m, 0, sizeof(m));
+        m.type = NM_START; m.session = 0x77;
+        m.u.start.mission = mission; m.u.start.delay = 1;
+        int len = NETP_Encode(&m, buf, sizeof(buf));
+        CHECK(len > 0);
+        NET_Send(h, &to_g, buf, len);
+    }
+    int frames = 0;                                              // the host never sends records here,
+    while (!NETG_FrameInput(1) && frames < 20)                   // so the guest stalls after its first
+    {                                                            // frames and times out
+        CHECK(!NETG_FrameEnd());
+        frames++;
+    }
+    CHECK(frames < 20 && NETG_EndReason() == NR_TIMEOUT);
+
+    int acks_now = 0, acks_stale = 0;
+    NETP_MSG r;
+    NET_ADDR from;
+    int n;
+    while ((n = NET_Recv(h, &from, buf, sizeof(buf))) > 0)
+        if (NETP_Decode(buf, n, &r) && r.type == NM_START_ACK && r.session == 0x77)
+            (r.u.start_ack.mission == 5 ? acks_now : acks_stale)++;
+    CHECK(acks_now >= 1 && acks_stale == 0);
+
+    NETG_TestDetach();
+    netg_headless = 0; netg_test_timeout_ms = 0;
+    NET_Close(g); NET_Close(h);
+    std::puts("PASS a guest already in the mission confirms the host's resent mission start");
+}
+
 static void RunLanTests()
 {
     NetProtocol();
@@ -830,6 +1014,9 @@ static void RunLanTests()
     UdpLoopback();
     StartRoundTrip();
     LanInputRules();
+    LanSettings();
+    MissionStateReset();
+    LanStartReconfirm();
 #ifndef _WIN32
     LanTwoProcess();
     LanHostHandshake();

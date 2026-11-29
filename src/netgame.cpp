@@ -46,7 +46,9 @@ int netg_delay = 1;
 
 static char netg_address[64];        // guest: host to join ("" = search the LAN)
 static char netg_name[NETP_NAME_LEN] = "PILOT";
-static int args_given;               // command line overrides SETUP.INI
+// Settings given on the command line; each one overrides its SETUP.INI value.
+enum { ARG_MODE = 1, ARG_ADDRESS = 2, ARG_PORT = 4, ARG_DELAY = 8, ARG_NAME = 16 };
+static int args_given;
 
 /* Session */
 static NET_SOCKET sock = NET_INVALID_SOCKET;
@@ -132,37 +134,41 @@ NETG_ParseArgs(
         if (!strcmp(argv[i], "-host"))
         {
             netg_mode = NETG_HOST;
-            args_given = 1;
+            args_given |= ARG_MODE;
         }
         else if (!strcmp(argv[i], "-join"))
         {
             netg_mode = NETG_GUEST;
+            args_given |= ARG_MODE;
+            // "-join" alone means search the LAN, so it replaces a saved address too.
             netg_address[0] = 0;
             if (i + 1 < argc && argv[i + 1][0] != '-')
                 snprintf(netg_address, sizeof(netg_address), "%s", argv[++i]);
-            args_given = 1;
+            args_given |= ARG_ADDRESS;
         }
         else if (!strcmp(argv[i], "-port") && i + 1 < argc)
         {
             int p = atoi(argv[++i]);
             if (p > 0 && p < 65536)
+            {
                 netg_port = p;
-            args_given = 1;
+                args_given |= ARG_PORT;
+            }
         }
         else if (!strcmp(argv[i], "-netdelay") && i + 1 < argc)
         {
             netg_delay = atoi(argv[++i]);
-            args_given = 1;
+            if (netg_delay < 1) netg_delay = 1;
+            if (netg_delay > LS_MAX_DELAY) netg_delay = LS_MAX_DELAY;
+            args_given |= ARG_DELAY;
         }
         else if (!strcmp(argv[i], "-name") && i + 1 < argc)
         {
             copy_name(netg_name, argv[++i]);
-            args_given = 1;
+            args_given |= ARG_NAME;
         }
     }
-    if (netg_delay < 1) netg_delay = 1;
-    if (netg_delay > LS_MAX_DELAY) netg_delay = LS_MAX_DELAY;
-    return args_given;
+    return args_given != 0;
 }
 
 void
@@ -172,20 +178,31 @@ NETG_LoadPrefs(
 {
     char buf[64];
 
-    if (args_given)
-        return;
-    netg_mode = INI_GetPreferenceLong("Setup", "LanMode", NETG_OFF);
-    if (netg_mode < NETG_OFF || netg_mode > NETG_GUEST)
-        netg_mode = NETG_OFF;
-    INI_GetPreference("Setup", "LanAddress", netg_address, sizeof(netg_address), "");
-    netg_port = INI_GetPreferenceLong("Setup", "LanPort", NETP_DEFAULT_PORT);
-    if (netg_port <= 0 || netg_port > 65535)
-        netg_port = NETP_DEFAULT_PORT;
-    netg_delay = INI_GetPreferenceLong("Setup", "LanDelay", 1);
-    if (netg_delay < 1) netg_delay = 1;
-    if (netg_delay > LS_MAX_DELAY) netg_delay = LS_MAX_DELAY;
-    INI_GetPreference("Setup", "LanName", buf, sizeof(buf), "PILOT");
-    copy_name(netg_name, buf);
+    if (!(args_given & ARG_MODE))
+    {
+        netg_mode = INI_GetPreferenceLong("Setup", "LanMode", NETG_OFF);
+        if (netg_mode < NETG_OFF || netg_mode > NETG_GUEST)
+            netg_mode = NETG_OFF;
+    }
+    if (!(args_given & ARG_ADDRESS))
+        INI_GetPreference("Setup", "LanAddress", netg_address, sizeof(netg_address), "");
+    if (!(args_given & ARG_PORT))
+    {
+        netg_port = INI_GetPreferenceLong("Setup", "LanPort", NETP_DEFAULT_PORT);
+        if (netg_port <= 0 || netg_port > 65535)
+            netg_port = NETP_DEFAULT_PORT;
+    }
+    if (!(args_given & ARG_DELAY))
+    {
+        netg_delay = INI_GetPreferenceLong("Setup", "LanDelay", 1);
+        if (netg_delay < 1) netg_delay = 1;
+        if (netg_delay > LS_MAX_DELAY) netg_delay = LS_MAX_DELAY;
+    }
+    if (!(args_given & ARG_NAME))
+    {
+        INI_GetPreference("Setup", "LanName", buf, sizeof(buf), "PILOT");
+        copy_name(netg_name, buf);
+    }
 }
 
 /* ======================================================================== */
@@ -500,6 +517,21 @@ message_and_wait(
 /* ======================================================================== */
 /* Mission start message (host -> guest)                                     */
 
+/* Both PCs settle the selected special weapon the same way before a mission:
+ * -1 (none, as for a fresh pilot) stays, anything not equipped as a special
+ * weapon moves to the next one that is. */
+static void
+settle_special(
+    void
+)
+{
+    if (plr.sweapon == -1)
+        return;
+    if (plr.sweapon < 0 || plr.sweapon >= S_LAST_OBJECT
+        || !OBJS_IsEquip(plr.sweapon) || !OBJS_GetLib(plr.sweapon)->specialw)
+        OBJS_GetNext();
+}
+
 static void
 build_start(
     NETP_MSG *m
@@ -508,6 +540,7 @@ build_start(
     NETP_START *s = &m->u.start;
     OBJ *cur;
 
+    settle_special();
     memset(m, 0, sizeof(*m));
     m->type = NM_START;
     m->session = session;
@@ -549,6 +582,8 @@ apply_start(
     for (int i = 0; i < s->nobjs; i++)
         if (s->objs[i].type >= S_LAST_OBJECT)
             return 0;
+    if (s->sweapon < -1 || s->sweapon >= S_LAST_OBJECT)
+        return 0;
 
     OBJS_Clear();
     memset(&plr, 0, sizeof(plr));
@@ -573,8 +608,7 @@ apply_start(
     }
     cur_game = s->cur_game;
     for (int i = 0; i < 3; i++) game_wave[i] = s->game_wave[i];
-    if (!OBJS_IsEquip(plr.sweapon))
-        OBJS_GetNext();
+    settle_special();
     RAP_SetPlayerDiff();
     netg_delay = s->delay;
     mission_id = s->mission;
@@ -1078,6 +1112,19 @@ pump(
             // A new guest while one is playing: refuse; the same guest reconnecting: welcome.
             handle_hello(&m, &from);
             break;
+        case NM_START:
+            // The host still sends this mission: our confirmations were lost. Confirm again,
+            // or it never starts and both PCs wait on each other.
+            if (netg_mode == NETG_GUEST && m.u.start.mission == mission_id)
+            {
+                NETP_MSG ack;
+                memset(&ack, 0, sizeof(ack));
+                ack.type = NM_START_ACK;
+                ack.session = session;
+                ack.u.start_ack.mission = mission_id;
+                send_msg(&peer, &ack);
+            }
+            break;
         default:
             break;
         }
@@ -1234,9 +1281,14 @@ NETG_FrameInput(
     for (int p = 0; p < 2; p++)
         if (r[p].event == NE_SPECIAL && r[p].arg < S_LAST_OBJECT)
             OBJS_MakeSpecial(r[p].arg);
+    // Both players may pause on the same frame; an abort request wins, so
+    // Esc from either PC always reaches the abort prompt.
+    int pauser = -1;
     for (int p = 0; p < 2; p++)
-        if (r[p].event == NE_PAUSE)
-            return pause_loop(p, r[p].arg ? 1 : 0);
+        if (r[p].event == NE_PAUSE && (pauser < 0 || (r[p].arg && !r[pauser].arg)))
+            pauser = p;
+    if (pauser >= 0)
+        return pause_loop(pauser, r[pauser].arg ? 1 : 0);
     return 0;
 }
 
@@ -1298,4 +1350,14 @@ int NETG_TestApplyStart(const NETP_START *s) { return apply_start(s); }
 const LOCKSTEP *NETG_TestLockstep(void) { return &ls; }
 void NETG_TestDetach(void) { sock = NET_INVALID_SOCKET; have_peer = 0; active = 0; }
 uint32_t NETG_TestDataCrc(void) { return game_data_crc() | 1; }
+void NETG_TestSettings(int *mode, char *address, int *port, int *delay, char *name)
+{
+    *mode = netg_mode; *port = netg_port; *delay = netg_delay;
+    strcpy(address, netg_address); strcpy(name, netg_name);
+}
+void NETG_TestResetSettings(void)
+{
+    args_given = 0; netg_mode = NETG_OFF; netg_address[0] = 0;
+    netg_port = NETP_DEFAULT_PORT; netg_delay = 1; strcpy(netg_name, "PILOT");
+}
 #endif

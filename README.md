@@ -150,7 +150,8 @@ or start Raptor from the command line:
 | `-name NAME` | Your name, shown to the other player |
 
 The same settings live in `SETUP.INI` under `[Setup]` as `LanMode` (0 off, 1 host,
-2 join), `LanAddress`, `LanPort`, `LanDelay` and `LanName`; command-line options win.
+2 join), `LanAddress`, `LanPort`, `LanDelay` and `LanName`. Each command-line option
+overrides only its own setting, so `-name Alice` keeps a saved `LanMode`.
 
 - **Joining:** the host plays as usual. At each mission start it shows *Waiting for
   player 2* with the address to join; Esc plays that mission alone. The guest goes

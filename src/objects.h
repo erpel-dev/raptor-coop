@@ -72,6 +72,8 @@ typedef struct OBJ_S
 
 extern OBJ first_objs, last_objs;
 
+extern int think_cnt, objuse_flag;
+
 void OBJS_Init(void);
 int OBJS_Add(int type);
 void OBJS_GetNext(void);

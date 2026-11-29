@@ -737,17 +737,21 @@ RAP_DisplayStats(
 /***************************************************************************
 RAP_PaletteStuff() - 
  ***************************************************************************/
+// Palette cycling draws from the game's random numbers, so its phase is part
+// of the simulation and restarts with every mission (see RAP_ResetMissionState).
+static struct { int wblink, glow1, glow2, cnt, palcnt, blink; } palcycle = { 0, 0, 8, 0, 0, 0 };
+
 void 
 RAP_PaletteStuff(
     void
 )
 {
-    static int wblink = 0;
-    static int glow1 = 0;
-    static int glow2 = 8;
-    static int cnt = 0;
-    static int palcnt = 0;
-    static int blink = 0;
+    int &wblink = palcycle.wblink;
+    int &glow1 = palcycle.glow1;
+    int &glow2 = palcycle.glow2;
+    int &cnt = palcycle.cnt;
+    int &palcnt = palcycle.palcnt;
+    int &blink = palcycle.blink;
     int offset;
     char *pal1, *pal2;
     int num;
@@ -876,6 +880,31 @@ RAP_PaletteStuff(
 }
 
 /***************************************************************************
+RAP_ResetMissionState() - Restarts the counters a mission's simulation uses.
+Without this they carry over from earlier missions, so a LAN guest that just
+joined (or a demo played back later) would run a different game.
+ ***************************************************************************/
+void
+RAP_ResetMissionState(
+    void
+)
+{
+    gl_cnt = 0;
+    think_cnt = 0;              // shield recharge
+    objuse_flag = 0;
+    spark_delay = 0;
+    flare_delay = 0;
+    startfadeflag = 0;
+    fadecnt = 0;
+    palcycle.wblink = 0;
+    palcycle.glow1 = 0;
+    palcycle.glow2 = 8;
+    palcycle.cnt = 0;
+    palcycle.palcnt = 0;
+    palcycle.blink = 0;
+}
+
+/***************************************************************************
 Do_Game () - The main game thing this is it dude
  ***************************************************************************/
 int            // TRUE=Aborted, FALSE = timeout
@@ -894,6 +923,7 @@ Do_Game(
     draw_player = 1;
 
     wsrand(game_wave[cur_game] << 10);
+    RAP_ResetMissionState();
     
     fadeflag = 0;
     end_fadeflag = 0;
@@ -1291,6 +1321,8 @@ Do_Game(
                 break;
         }
     } while (!end_wave);
+    
+    NETG_MissionEnd();      // LAN: keep answering until the other PC has its last frames
     
     GFX_FadeOut(0, 0, 0, 32);
 

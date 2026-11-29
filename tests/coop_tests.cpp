@@ -21,6 +21,8 @@
 #include "gfxapi.h"
 #include "rap.h"
 #include "statehash.h"
+#include "prefapi.h"
+#include "tile.h"
 
 extern int control_pause, k_Up, k_Down, k_Left, k_Right;
 extern int k_Fire, k_FireSp, k_ChangeSp, k_Mega, m_lookup[3];
@@ -705,7 +707,7 @@ static void SetPadState(SDL_GameController *pad)
 // machine and compiler: LAN co-op needs x86 PCs and ARM phones to compute
 // exactly the same game. Keyboard and mouse input only, so the result doesn't
 // depend on SDL's controller handling.
-static const uint32_t GOLDEN_DIGEST = 0x7f60d799u;
+static const uint32_t GOLDEN_DIGEST = 0x389081f5u;
 
 static uint32_t RunDigestSimulation()
 {
@@ -728,6 +730,7 @@ static uint32_t RunDigestSimulation()
         control = mission % 2 ? I_MOUSE : I_KEYBOARD;
         curplr_diff = (mission / 2) % 4;
         wsrand(mission * 977 + 1);
+        RAP_ResetMissionState();                     // as Do_Game does
         OBJS_Add(S_FORWARD_GUNS);
         for (int t : { S_FORWARD_GUNS, S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB })
             OBJS_GetLib(t)->actf = Fire;
@@ -989,9 +992,9 @@ int main()
     CoopShieldHud(); AltGrShadow(); CoopSoak(); SimulationDigest();
     RunLanTests();
 #ifdef _WIN32
-    std::puts("All 23 co-op and LAN regression groups passed");
+    std::puts("All 26 co-op and LAN regression groups passed");
 #else
-    std::puts("All 25 co-op and LAN regression groups passed");
+    std::puts("All 28 co-op and LAN regression groups passed");
 #endif
     return 0;
 }
