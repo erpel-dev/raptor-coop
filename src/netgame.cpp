@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "SDL.h"
 #include "common.h"
 #include "rap.h"
@@ -72,7 +78,6 @@ static int queued_event, queued_arg;
 static uint32_t last_send_ms;
 static uint32_t last_pause_frame;
 static int last_pause_final = -1;
-static int peer_left_mission;        // the guest is back to asking for the next mission
 static int marker_color;
 
 /* Guest between missions */
@@ -93,7 +98,9 @@ static uint32_t guest_refused_ms;
 int netg_headless;
 uint32_t netg_test_timeout_ms;
 int (*netg_test_pause_input)(void);      // 0 = nothing, 1 = a key, 2 = Esc
+void (*netg_test_read_keys)(void);       // what reading the real keyboard would do
 int netg_test_drop, netg_test_dup, netg_test_swap;   // percent of sent packets
+uint32_t netg_test_mute_until;                       // all packets until then are lost
 static uint32_t fault_seed = 99;
 static int fault_roll(void)
 {
@@ -110,6 +117,7 @@ static uint32_t connect_timeout(void) { return CONNECT_TIMEOUT_MS; }
 static uint32_t start_timeout(void) { return START_TIMEOUT_MS; }
 #endif
 #define STALL_BANNER_MS      400
+#define ABORT_WAIT_MS        2000
 #define END_LINGER_MS        1000    // keep answering a peer that may have missed our ending
 
 /* Raise this whenever a change makes the same inputs play out differently, or
@@ -256,17 +264,17 @@ open_glb(
 {
     // The same places in the same order as GLB_OpenFile: with several copies
     // around, this must read the one the game runs on.
-    static const char *names[2] = { "file%04d.glb", "FILE%04d.GLB" };
-    char name[32], path[1024];
+    char path[1024];
     for (int external = 0; external < 2; external++)
-        for (int i = 0; i < 2; i++)
-        {
-            snprintf(name, sizeof(name), names[i], num);
-            snprintf(path, sizeof(path), "%s%s", external ? RAP_GetPath() : "", name);
-            FILE *f = fopen(path, "rb");
-            if (f)
-                return f;
-        }
+    {
+        const char *dir = external ? RAP_GetPath() : "";
+        snprintf(path, sizeof(path), "%sfile%04d.glb", dir, num);
+        if (access(path, 0))                 // only its absence makes the uppercase name count
+            snprintf(path, sizeof(path), "%sFILE%04d.GLB", dir, num);
+        FILE *f = fopen(path, "rb");
+        if (f)
+            return f;
+    }
     return NULL;
 }
 
@@ -341,7 +349,7 @@ open_socket(
     return 1;
 }
 
-static void
+static int
 send_msg(
     const NET_ADDR *to,
     NETP_MSG *m
@@ -350,19 +358,19 @@ send_msg(
     uint8_t buf[NETP_MAX_PACKET];
     int len = NETP_Encode(m, buf, sizeof(buf));
     if (len <= 0)
-        return;
+        return 0;
 #ifdef RAPTOR_TESTING
     static uint8_t held[NETP_MAX_PACKET];
     static int held_len;
     static NET_ADDR held_to;
-    if (netg_test_drop && fault_roll() < netg_test_drop)
-        return;
+    if (SDL_GetTicks() < netg_test_mute_until || (netg_test_drop && fault_roll() < netg_test_drop))
+        return 1;
     if (netg_test_swap && !held_len && fault_roll() < netg_test_swap)
     {
         memcpy(held, buf, (size_t)len);      // send after the next packet: reordered
         held_len = len;
         held_to = *to;
-        return;
+        return 1;
     }
     NET_Send(sock, to, buf, len);
     if (netg_test_dup && fault_roll() < netg_test_dup)
@@ -372,8 +380,9 @@ send_msg(
         NET_Send(sock, &held_to, held, held_len);
         held_len = 0;
     }
+    return 1;
 #else
-    NET_Send(sock, to, buf, len);
+    return NET_Send(sock, to, buf, len) > 0;
 #endif
 }
 
@@ -393,6 +402,47 @@ send_simple(
     send_msg(&peer, &m);
 }
 
+/* The last mission, for a peer that still waits for our part of its ending after
+ * we have left it (ls and the last pause keep their contents until the next one). */
+static NET_ADDR last_peer;
+static uint32_t last_session, last_tag;
+
+static void
+answer_last_mission(
+    const NETP_MSG *m
+)
+{
+    NETP_MSG r;
+
+    memset(&r, 0, sizeof(r));
+    if (m->type == NM_PAUSE)
+    {
+        if (m->u.pause.left || m->u.pause.frame != last_pause_frame || last_pause_final < 0)
+            return;
+        r.type = NM_PAUSE;
+        r.session = last_tag;
+        r.u.pause = m->u.pause;
+        r.u.pause.state = (uint8_t)last_pause_final;
+        r.u.pause.left = 1;
+    }
+    else if (ls.desync)
+    {
+        r.type = NM_BYE;
+        r.session = last_session;
+        r.u.bye.reason = NR_DESYNC;
+    }
+    else
+    {
+        // No answer to a peer that knows how our mission ended: if it has left
+        // as well, the two would go on answering each other.
+        if (!ls.final || (m->u.input.ended & NF_SAW_END))
+            return;
+        LS_OnInput(&ls, &m->u.input, now_ms());
+        LS_MakeInput(&ls, &r, last_tag, now_ms());
+    }
+    send_msg(&last_peer, &r);
+}
+
 /* Next datagram from the current peer for this session (or a HELLO). */
 static int
 recv_msg(
@@ -410,6 +460,12 @@ recv_msg(
             continue;
         if (m->type == NM_HELLO || m->type == NM_WELCOME || m->type == NM_REFUSE)
             return 1;                         // session not settled yet
+        if (!active && last_tag && (m->type == NM_INPUT || m->type == NM_PAUSE)
+            && m->session == last_tag && NET_SameAddr(from, &last_peer))
+        {
+            answer_last_mission(m);
+            continue;
+        }
         if (!have_peer || !NET_SameAddr(from, &peer))
             continue;
         if (m->type == NM_INPUT || m->type == NM_PAUSE)
@@ -497,6 +553,7 @@ show_banner(
 /* Keys are read without waiting for their release: the other PC depends on this
  * one to keep answering. Each press counts once, however long it lasts. */
 static int esc_held, abort_held, pause_held;
+static int keys_fresh;               // the next poll only notes which keys are down already
 
 static int esc_down(void) { return KBD_Key(SC_ESC) || JOY_GetButton(JOYBACK); }
 static int abort_down(void) { return esc_down() || (KBD_Key(SC_X) && KBD_Key(SC_ALT)); }
@@ -624,6 +681,18 @@ build_start(
     }
 }
 
+/* What a guest does with a mission start: 0 = nothing (a late copy of an earlier
+ * one), 1 = confirm again (it has played this one), 2 = play it. */
+static int
+start_is_new(
+    uint32_t mission
+)
+{
+    if (start_session != session || mission_id == 0)
+        return 2;
+    return mission == mission_id ? 1 : (int32_t)(mission - mission_id) > 0 ? 2 : 0;
+}
+
 static int
 apply_start(
     const NETP_START *s
@@ -631,7 +700,7 @@ apply_start(
 {
     OBJ inobj;
 
-    if (s->cur_game < 0 || s->cur_game > 2 || s->nobjs > MAX_OBJS)
+    if (s->cur_game < 0 || s->cur_game > 2 || !gameflag[s->cur_game] || s->nobjs > MAX_OBJS)
         return 0;
     for (int i = 0; i < 3; i++)
         if (s->game_wave[i] < 0 || s->game_wave[i] > 8)
@@ -769,6 +838,7 @@ NETG_HostPrepareMission(
     NETP_MSG m, start;
     NET_ADDR from;
     uint32_t last_start = 0, start_since = 0;
+    int cant_play = 0;
 
     active = 0;
     end_reason = 0;
@@ -808,8 +878,13 @@ NETG_HostPrepareMission(
         {
             if (m.type == NM_HELLO)
             {
-                if (handle_hello(&m, &from))
-                    start_since = 0;         // player 2 is there; others don't keep its place
+                // Only a new player 2 gets the full time to answer the mission start.
+                int known = have_peer;
+                if (handle_hello(&m, &from) && !known)
+                {
+                    start_since = 0;
+                    cant_play = 0;
+                }
             }
             else if (m.type == NM_START_ACK && m.u.start_ack.mission == mission_id)
             {
@@ -817,7 +892,10 @@ NETG_HostPrepareMission(
                 return 1;
             }
             else if (m.type == NM_BYE)
+            {
+                cant_play = m.u.bye.reason == NR_DATA;
                 drop_peer();
+            }
         }
 
         if (have_peer)
@@ -836,7 +914,7 @@ NETG_HostPrepareMission(
         }
 
         char who[64];
-        snprintf(who, sizeof(who), "PLAYER 2: %s", have_peer ? peer_name : "NOT CONNECTED");
+        snprintf(who, sizeof(who), "PLAYER 2: %s", have_peer ? peer_name : cant_play ? "CAN'T PLAY THIS MISSION" : "NOT CONNECTED");
         show_screen("WAITING FOR PLAYER 2", addr_line, who, KEY_ESC " = PLAY THIS MISSION ALONE");
         if (esc_pressed())
         {
@@ -946,6 +1024,7 @@ NETG_GuestMain(
     NET_ADDR from;
     char line2[96], result[96] = "";
     uint32_t last_hello = 0;
+    int can_send = 1;
 
     guest_connected = 0;
     guest_refused = 0;
@@ -985,7 +1064,10 @@ NETG_GuestMain(
                 ack.type = NM_START_ACK;
                 ack.session = session;
                 // A resend of the mission we already ran (same host session): confirm again.
-                if (m.u.start.mission == mission_id && mission_id != 0 && start_session == session)
+                int play = start_is_new(m.u.start.mission);
+                if (!play)
+                    continue;
+                if (play == 1)
                 {
                     ack.u.start_ack.mission = mission_id;   // a resend: confirm again
                     send_msg(&peer, &ack);
@@ -993,7 +1075,12 @@ NETG_GuestMain(
                 }
                 if (!apply_start(&m.u.start))
                 {
-                    snprintf(result, sizeof(result), "THE HOST SENT A MISSION THAT CAN'T BE PLAYED");
+                    // Give the place back, or the host would offer the same mission forever.
+                    for (int i = 0; i < 5; i++)
+                        send_simple(NM_BYE, NR_DATA);
+                    guest_connected = 0;
+                    drop_peer();
+                    message_and_wait("THE HOST'S MISSION CAN'T BE PLAYED HERE", NULL);
                     continue;
                 }
                 ack.u.start_ack.mission = mission_id;
@@ -1032,7 +1119,7 @@ NETG_GuestMain(
         // Keep saying hello while waiting, so a host that gave up on us takes us back.
         if (now_ms() - last_hello > (guest_connected ? 2000u : 500u))
         {
-            send_msg(guest_connected ? &peer : &guest_target, &hello);
+            can_send = send_msg(guest_connected ? &peer : &guest_target, &hello);
             last_hello = now_ms();
         }
 
@@ -1047,7 +1134,9 @@ NETG_GuestMain(
                 snprintf(line2, sizeof(line2), "SEARCHING THE LAN ON PORT %d", netg_port);
             else
                 snprintf(line2, sizeof(line2), "CONNECTING TO %s", netg_address);
-            if (guest_refusal_shown())
+            if (!can_send)
+                show_screen(line2, "THIS DEVICE CAN'T SEND TO THE NETWORK", "CHECK ITS CONNECTION AND FIREWALL", KEY_ESC " = QUIT");
+            else if (guest_refusal_shown())
                 show_screen(line2, guest_refusal[0], guest_refusal[1], KEY_ESC " = QUIT");
             else
                 show_screen(line2, "THE HOST JOINS YOU AT ITS NEXT MISSION START", result[0] ? result : NULL, KEY_ESC " = QUIT");
@@ -1103,8 +1192,10 @@ NETG_MissionBegin(
     last_send_ms = 0;
     last_pause_frame = 0;
     last_pause_final = -1;
-    peer_left_mission = 0;
-    ignore_held_keys();
+    last_peer = peer;
+    last_session = session;
+    last_tag = mission_tag();
+    keys_fresh = 1;
     marker_color = palette ? GFX_Remap(palette, 63, 63, 63) : 255;
 }
 
@@ -1115,6 +1206,20 @@ NETG_PollKeys(
     void
 )
 {
+    if (keys_fresh)
+    {
+        // The mission start and the pause clear the keyboard state, so a key that
+        // is still held would look like a new press.
+#ifdef RAPTOR_TESTING
+        if (netg_test_read_keys)
+            netg_test_read_keys();
+        else
+#endif
+            KBD_PollFromSDL();
+        ignore_held_keys();
+        keys_fresh = 0;
+        return;
+    }
     esc_held = esc_down();                   // not a reason to leave if the game stalls now
     if (newly_down(&abort_held, abort_down()))
         NETG_QueueEvent(NE_PAUSE, 1);        // "abort mission?"; outranks a pause
@@ -1262,6 +1367,15 @@ fail(
     return 1;
 }
 
+/* The peer's mission is over, but ours goes on: the games differ. */
+static int
+peer_ended_before_us(
+    void
+)
+{
+    return ls.peer_final && !ls.final && ls.frame > ls.peer_final;
+}
+
 /* Drain the socket during play. Returns a NETP_REASON to end the mission. */
 static int
 pump(
@@ -1285,8 +1399,7 @@ pump(
             break;
         case NM_HELLO:
             // A new guest while one is playing: refuse; the same guest reconnecting: welcome.
-            if (handle_hello(&m, &from))
-                peer_left_mission = 1;       // guests say hello only between missions
+            handle_hello(&m, &from);
             break;
         case NM_START:
             // The host still sends this mission: our confirmations were lost. Confirm again,
@@ -1305,7 +1418,7 @@ pump(
             break;
         }
     }
-    if (ls.desync)
+    if (ls.desync || peer_ended_before_us())
         return NR_DESYNC;
     uint32_t limit = ls.rtt_ms || ls.peer_send_ms ? play_timeout() : connect_timeout();
     if (now_ms() - ls.last_recv_ms > limit)
@@ -1321,7 +1434,7 @@ pause_loop(
     int prompt
 )
 {
-    uint32_t frame = ls.frame, last_tx = 0, decided_at = 0;
+    uint32_t frame = ls.frame, last_tx = 0, decided_at = 0, aborted_at = 0;
     int state = NP_PAUSED, peer_state = NP_PAUSED, armed = 0;
     char text[80];
     NETP_MSG m;
@@ -1360,6 +1473,11 @@ pause_loop(
             }
             else if (m.type == NM_PAUSE)
                 answer_old_pause(&m.u.pause);       // we already paused again
+        }
+        if (ls.desync || peer_ended_before_us())
+        {
+            fail(NR_DESYNC);
+            return 1;
         }
         if (now_ms() - ls.last_recv_ms > play_timeout())
         {
@@ -1400,6 +1518,13 @@ pause_loop(
                 break;
         }
 
+        // Nothing can undo an abort, so don't wait long for a peer whose answer got
+        // lost and who may have left already.
+        if (state != NP_ABORT)
+            aborted_at = now_ms();
+        else if (now_ms() - aborted_at > ABORT_WAIT_MS)
+            break;
+
         show_banner(text);
         SDL_Delay(2);
     }
@@ -1410,6 +1535,7 @@ pause_loop(
     {
         wait_key_release();
         IMS_StartAck();
+        keys_fresh = 1;
     }
     if (state == NP_ABORT)
     {
@@ -1439,8 +1565,6 @@ NETG_FrameInput(
     {
         if ((reason = pump()) != 0)
             return fail(reason);
-        if (ls.peer_final && ls.frame > ls.peer_final)
-            return fail(NR_DESYNC);      // the peer's mission ended, ours goes on
         if (LS_Ready(&ls))
             break;
         if (now_ms() - last_send_ms >= RESEND_MS)
@@ -1507,8 +1631,8 @@ final_check(
     {
         if ((reason = pump()) != 0)
             return reason;
-        if (peer_left_mission)
-            return 0;
+        if (now_ms() - start > play_timeout() && !ls.peer_final)
+            return NR_TIMEOUT;               // still there, but never gets to the end
         if (ls.peer_final)
         {
             if (!seen)
@@ -1586,6 +1710,19 @@ int NETG_TestGuestReturns(void)
     guest_drop_old_msgs(result, sizeof(result));
     return guest_connected;
 }
+int NETG_TestStartIsNew(uint32_t last, uint32_t mission, int same_session)
+{
+    mission_id = last; session = 1; start_session = same_session ? 1 : 2;
+    return start_is_new(mission);
+}
+void NETG_TestLobbyPoll(void)            // as the waiting screens do
+{
+    NETP_MSG m;
+    NET_ADDR from;
+    while (recv_msg(&m, &from))
+    {
+    }
+}
 void NETG_TestTakeEvent(int *event, int *arg)
 {
     *event = queued_event; *arg = queued_arg;
@@ -1630,7 +1767,7 @@ void NETG_TestBuildStart(NETP_MSG *m) { build_start(m); }
 void NETG_TestApplyRec(int p, const NETP_REC *r) { apply_rec(p, r); }
 int NETG_TestApplyStart(const NETP_START *s) { return apply_start(s); }
 const LOCKSTEP *NETG_TestLockstep(void) { return &ls; }
-void NETG_TestDetach(void) { sock = NET_INVALID_SOCKET; have_peer = 0; active = 0; }
+void NETG_TestDetach(void) { sock = NET_INVALID_SOCKET; have_peer = 0; active = 0; last_tag = 0; }
 uint32_t NETG_TestDataCrc(void) { return game_data_crc() | 1; }
 void NETG_TestSettings(int *mode, char *address, int *port, int *delay, char *name)
 {

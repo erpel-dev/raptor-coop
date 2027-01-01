@@ -45,6 +45,8 @@ extern int titems[], eitems[];
 extern short hits[], tdead[];
 void TClear(void);
 void I_HandleKeyboardEvent(SDL_Event *sdlevent);
+int RAP_TestMove(const char *from, const char *to);
+extern int gameflag[4];
 int RAP_TestInstallShareware(const char *zip_path, const char *dest_dir);
 
 // Assertions must remain enabled in Release/RelWithDebInfo builds.
@@ -61,6 +63,7 @@ static void Reset(int count = 2)
     std::memset(&plr, 0, sizeof(plr));
     plr.sweapon = -1;
     reg_flag = 1;
+    for (int i = 0; i < 4; i++) gameflag[i] = 1;
     OBJS_Init();
     OBJS_Add(S_ENERGY);
     RAP_InitPlayers(count);
@@ -1187,6 +1190,7 @@ static void ShipDeaths()
     // One player: the ship burns, still steerable, and only then blows up.
     Reset(1); ANIMS_Clear();
     players[0].energy = 0;
+    CHECK(RAP_PlayerFlies(0));                                   // no gap between the hit and the fire
     RAP_PlayerDeaths();
     CHECK(startendwave == END_DURATION && RAP_PlayerFlies(0) && RAP_LivingPlayerCount() == 0);
     keyboard[SC_RIGHT] = 1;
@@ -1308,11 +1312,18 @@ static void SharewareInstall()
         WriteFile("file0000.glb", "mine");
         CHECK(!RAP_TestInstallShareware(download, "./"));
         CHECK(FileHas("file0000.glb", "mine"));
-        for (const char *left : { "FILE0000.GLB", "FILE0001.GLB", "FILE0000.part", "FILE0001.part" })
+        for (const char *left : { "FILE0000.GLB", "FILE0001.GLB" })
             CHECK(access(left, 0) != 0);
     }
+    // A file that appears while the download is being unpacked isn't replaced either.
+    WriteFile("new.part", "new"); WriteFile("FILE0001.GLB", "mine");
+    CHECK(RAP_TestMove("new.part", "FILE0001.GLB") && FileHas("FILE0001.GLB", "mine") && access("new.part", 0) != 0);
+    CHECK(unlink("FILE0001.GLB") == 0);
+    WriteFile("new.part", "new");
+    CHECK(RAP_TestMove("new.part", "FILE0001.GLB") && FileHas("FILE0001.GLB", "new") && access("new.part", 0) != 0);
+    CHECK(unlink("FILE0001.GLB") == 0);
     for (const char *name : { "wrong.zip", "empty.zip", "file0000.glb" }) CHECK(unlink(name) == 0);
-    CHECK(chdir(old_dir) == 0 && rmdir(dir) == 0);
+    CHECK(chdir(old_dir) == 0 && rmdir(dir) == 0);               // and no temporary file is left behind
     std::puts("PASS a wrong or broken shareware download installs nothing and keeps the user's files");
 }
 #endif

@@ -13,10 +13,12 @@
 #ifdef _WIN32
 #include <io.h>
 #include <windows.h>
+#include <process.h>
 #include <urlmon.h>
 #pragma comment(lib, "urlmon.lib")
 #else
 #include <unistd.h>
+#include <errno.h>
 #endif
 
 #ifndef PATH_MAX
@@ -144,13 +146,46 @@ extract_shareware_glb(mz_zip_archive *zip, int which, const char *out)
     return 0;
 }
 
+/* Puts a finished file in place, but never over one that has appeared meanwhile.
+ * Returns 1 when the name holds a complete file afterwards. */
+static int
+move_without_replacing(const char *from, const char *to)
+{
+#ifdef _WIN32
+    if (!MoveFileA(from, to) && GetLastError() != ERROR_ALREADY_EXISTS)     // doesn't replace
+        return 0;
+#else
+    if (link(from, to) != 0 && errno != EEXIST)
+    {
+        // No hard links here (FAT, some network drives): copy, still without replacing.
+        char buf[65536];
+        size_t n;
+        FILE *in = fopen(from, "rb"), *out = fopen(to, "wbx");
+        int ok = in && out;
+        while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0)
+            ok = fwrite(buf, 1, n, out) == n;
+        ok = ok && !ferror(in);
+        if (in)
+            fclose(in);
+        if (out && fclose(out) != 0)
+            ok = 0;
+        if (out && !ok)
+            remove(to);
+        if (!ok)
+            return 0;
+    }
+#endif
+    remove(from);
+    return 1;
+}
+
 /* Installs the data files that are missing. Everything is extracted and checked
  * under temporary names first, and files the user already has are never touched. */
 static int
 install_shareware_glbs(const char *zip_path, const char *dest_dir)
 {
     mz_zip_archive zip;
-    char part[2][PATH_MAX], out[PATH_MAX];
+    char part[2][PATH_MAX], out[PATH_MAX], name[64];
     int ok = 1, wanted[2], i;
 
     memset(&zip, 0, sizeof(zip));
@@ -163,7 +198,8 @@ install_shareware_glbs(const char *zip_path, const char *dest_dir)
     for (i = 0; i < 2; i++)
     {
         wanted[i] = !file_exists_cwd_or_path(kShareware[i].name, kShareware[i].lower);
-        build_path(part[i], sizeof(part[i]), dest_dir, i ? "FILE0001.part" : "FILE0000.part");
+        snprintf(name, sizeof(name), "FILE000%d.%d.part", i, (int)getpid());
+        build_path(part[i], sizeof(part[i]), dest_dir, name);
         if (ok && wanted[i])
             ok = extract_shareware_glb(&zip, i, part[i]);
     }
@@ -175,7 +211,7 @@ install_shareware_glbs(const char *zip_path, const char *dest_dir)
             continue;
         build_path(out, sizeof(out), dest_dir, kShareware[i].name);
         if (ok)
-            ok = rename(part[i], out) == 0;
+            ok = move_without_replacing(part[i], out);
         if (!ok)
             remove(part[i]);
     }
@@ -185,6 +221,7 @@ install_shareware_glbs(const char *zip_path, const char *dest_dir)
 }
 
 #ifdef RAPTOR_TESTING
+int RAP_TestMove(const char *from, const char *to) { return move_without_replacing(from, to); }
 int RAP_TestInstallShareware(const char *zip_path, const char *dest_dir)
 {
     return install_shareware_glbs(zip_path, dest_dir);
@@ -224,6 +261,7 @@ download_and_install(void)
     const char *dest_dir = RAP_GetPath();
     char zip_path[PATH_MAX];
     char tmp_dir[PATH_MAX];
+    char name[64];
     int ok = 0;
 
     if (!dest_dir || !dest_dir[0])
@@ -234,7 +272,8 @@ download_and_install(void)
     }
 
     snprintf(tmp_dir, sizeof(tmp_dir), "%s", dest_dir);
-    build_path(zip_path, sizeof(zip_path), tmp_dir, "raptor12.zip.part");
+    snprintf(name, sizeof(name), "raptor12.%d.part", (int)getpid());
+    build_path(zip_path, sizeof(zip_path), tmp_dir, name);
 
     printf("assets_fetch: downloading shareware package...\n");
     printf("assets_fetch: %s\n", kZipDownloadUrl);

@@ -130,7 +130,7 @@ RAP_PlayerIsLiving(
 }
 
 /* The ship is on screen and obeys its pilot: a living one or, in single player,
- * one that burns until it blows up. */
+ * one that burns until it blows up (from the very frame that it was hit). */
 int
 RAP_PlayerFlies(
     int idx
@@ -138,8 +138,7 @@ RAP_PlayerFlies(
 {
     if (RAP_PlayerIsLiving(idx))
         return 1;
-    return idx == 0 && num_players == 1 && !NETG_Active()
-        && startendwave != -1 && players[0].alive && players[0].draw;
+    return idx == 0 && num_players == 1 && !NETG_Active() && players[0].alive && players[0].draw;
 }
 
 /* Ships in the mission about to start. A LAN host who flies alone really does:

@@ -8,6 +8,7 @@
 #include "statehash.h"
 #include "rapver.h"
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -15,7 +16,11 @@
 extern int netg_headless;
 extern uint32_t netg_test_timeout_ms;
 extern int (*netg_test_pause_input)(void);
+extern void (*netg_test_read_keys)(void);
+int NETG_TestStartIsNew(uint32_t last, uint32_t mission, int same_session);
+void NETG_TestLobbyPoll(void);
 extern int netg_test_drop, netg_test_dup, netg_test_swap;
+extern uint32_t netg_test_mute_until;
 void NETG_TestAttach(NET_SOCKET s, const NET_ADDR *peer, uint32_t session, uint32_t mission, int mode);
 void NETG_TestBuildStart(NETP_MSG *m);
 int NETG_TestApplyStart(const NETP_START *s);
@@ -404,6 +409,9 @@ static void StartRoundTrip()
     }
     bad = wire.u.start; bad.cur_game = 3;                    // there are three sectors
     CHECK(!NETG_TestApplyStart(&bad));
+    gameflag[1] = 0;                                         // a sector this PC has no data for
+    CHECK(!NETG_TestApplyStart(&wire.u.start));
+    gameflag[1] = 1;
     bad = wire.u.start; bad.diff[2] = 9;
     CHECK(!NETG_TestApplyStart(&bad));
     for (int num : { -1, 2000000000 })
@@ -524,7 +532,8 @@ static void LanInputRules()
 
 #ifndef _WIN32
 enum LanScenario { LAN_PLAY, LAN_PAUSE, LAN_ABORT, LAN_PAUSE_ABORT, LAN_DESYNC, LAN_QUIT, LAN_VANISH, LAN_MUTED,
-                   LAN_PAUSE_LOST, LAN_REPAUSE_LOST, LAN_END_DESYNC, LAN_END_LOST, LAN_END_QUIT };
+                   LAN_PAUSE_LOST, LAN_REPAUSE_LOST, LAN_ABORT_LOST, LAN_END_DESYNC, LAN_END_LOST, LAN_END_QUIT,
+                   LAN_END_HELLO, LAN_END_EARLY };
 static const int LAN_END_FRAME = 300;    // the LAN_END_* missions are complete after this frame
 
 static const int LAN_FRAMES = 640;
@@ -538,6 +547,7 @@ struct LanResult
     int specials;        // special-weapon events this PC sent
     int picks_applied;   // frames where a networked pick changed the special weapon
     int delay;
+    uint32_t ms;         // how long this PC took
     int voided;          // the mission was finished but doesn't count
     uint32_t hashes[LAN_FRAMES + 1];
     int16_t sent[LAN_FRAMES + 1][2];      // local ship position this PC sent at frame t
@@ -548,14 +558,8 @@ struct LanResult
 static int lan_role, lan_scenario, lan_pause_polls, lan_outages;
 static uint32_t lan_pause_entered;
 
-static Uint32 EndOutage(Uint32, void *) { netg_test_drop = 0; return 0; }
-
 // Everything this PC sends is lost for a while.
-static void StartOutage(Uint32 ms)
-{
-    netg_test_drop = 100;
-    CHECK(SDL_AddTimer(ms, EndOutage, NULL));
-}
+static void StartOutage(uint32_t ms) { netg_test_mute_until = SDL_GetTicks() + ms; }
 
 static int LanPauseInput()
 {
@@ -576,6 +580,16 @@ static int LanPauseInput()
         lan_pause_entered = 0;                                // a later pause needs a new key press
         return 1;
     }
+    // Both abort by themselves, and the host is gone before the guest hears of it.
+    if (lan_scenario == LAN_ABORT_LOST)
+    {
+        if (lan_role == NETG_HOST && !lan_outages)
+        {
+            lan_outages++;
+            StartOutage(1500);
+        }
+        return 2;
+    }
     // Only one PC answers; the other must follow it.
     if (lan_scenario == LAN_PAUSE)
         return lan_role == NETG_GUEST ? 1 : 0;
@@ -587,6 +601,7 @@ static int LanPauseInput()
 static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario, LanResult *res)
 {
     std::memset(res, 0, sizeof(*res));
+    const uint32_t started = SDL_GetTicks();
     lan_role = role; lan_scenario = scenario; lan_pause_polls = 0; lan_pause_entered = 0; lan_outages = 0;
     Reset(2); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear(); SetupHudScreen();
     OBJS_Add(S_FORWARD_GUNS);
@@ -616,6 +631,7 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
     netg_headless = 1;
     netg_test_timeout_ms = scenario == LAN_VANISH ? 1500 : 4000;
     netg_test_pause_input = LanPauseInput;
+    netg_test_mute_until = 0;
     netg_test_drop = 8; netg_test_dup = 5; netg_test_swap = 5;
     netg_delay = 2;
     NETG_TestAttach(s, &peer_addr, 0x5EED, 3, role);
@@ -645,6 +661,20 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
         // The guest lacks the host's input for its last frames when the host is done.
         if (scenario == LAN_END_LOST && role == NETG_HOST && t == LAN_END_FRAME - 3)
             StartOutage(800);
+        if (scenario == LAN_ABORT_LOST && role == NETG_HOST && t == 200)
+            NETG_QueueEvent(NE_PAUSE, 1);
+        // A join request from long ago arrives in the middle of the mission.
+        if (scenario == LAN_END_HELLO && role == NETG_GUEST && t == LAN_END_FRAME - 10)
+        {
+            NETP_MSG hello = {};
+            uint8_t buf[NETP_MAX_PACKET];
+            hello.type = NM_HELLO;
+            NETG_TestVersion(hello.u.hello.version);
+            NET_Send(s, &peer_addr, buf, NETP_Encode(&hello, buf, sizeof(buf)));
+        }
+        // The host's mission ends, the guest's goes on and into a pause.
+        if (scenario == LAN_END_EARLY && role == NETG_GUEST && t == LAN_END_FRAME - 1)
+            NETG_QueueEvent(NE_PAUSE, 0);
         if (scenario == LAN_ABORT && role == NETG_GUEST && t == 300)
             NETG_QueueEvent(NE_PAUSE, 1);
         if (scenario == LAN_PAUSE_ABORT && t == 300)          // same frame: host pauses, guest asks to abort
@@ -723,15 +753,17 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
         RAP_PaletteStuff();
         if (scenario == LAN_DESYNC && role == NETG_GUEST && t == 150)
             wrand();                                          // a planted divergence
-        if (scenario == LAN_END_DESYNC && role == NETG_GUEST && t == LAN_END_FRAME)
+        if ((scenario == LAN_END_DESYNC || scenario == LAN_END_HELLO) && role == NETG_GUEST && t == LAN_END_FRAME)
             wrand();                                          // on the very last frame
+        if (scenario == LAN_END_HELLO && role == NETG_GUEST && t == LAN_END_FRAME)
+            StartOutage(700);                                 // and the host can't be told at once
         res->hashes[res->frames++] = RAP_StateHash();
         if (NETG_FrameEnd())
         {
             res->ended = 1;
             break;
         }
-        if (RAP_LivingPlayerCount() == 0 || (scenario >= LAN_END_DESYNC && t == LAN_END_FRAME))
+        if (RAP_LivingPlayerCount() == 0 || (scenario >= LAN_END_DESYNC && t == LAN_END_FRAME && !(scenario == LAN_END_EARLY && role == NETG_GUEST)))
             break;
     }
     if (scenario == LAN_END_QUIT && role == NETG_GUEST)
@@ -745,6 +777,13 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
     else if (res->ended)
         NETG_MissionEnd(0);
     res->reason = NETG_EndReason();
+    res->ms = SDL_GetTicks() - started;
+    if (scenario == LAN_END_HELLO && role == NETG_GUEST)
+        for (int i = 0; i < 200; i++)                         // back on the waiting screen
+        {
+            NETG_TestLobbyPoll();
+            SDL_Delay(10);
+        }
     res->pause_polls = lan_pause_polls;
     IPT_PauseControl(0);
     NETG_TestDetach();
@@ -981,6 +1020,20 @@ static void LanTwoProcess()
     CHECK(lan_host.frames == LAN_END_FRAME + 1 && lan_guest.frames == LAN_END_FRAME + 1);
     CHECK(!lan_host.voided && !lan_guest.voided && lan_host.reason == 0 && lan_guest.reason == 0);
 
+    // The games differ on the last frame, the guest's word of it is lost, and an old
+    // join request suggests that the guest has simply gone on: still no win.
+    RunLanPair(LAN_END_HELLO, &lan_host, &lan_guest);
+    CHECK(lan_host.frames == LAN_END_FRAME + 1 && lan_host.reason == NR_DESYNC && (lan_host.ended || lan_host.voided));
+
+    // The guest pauses on a frame that the host's mission no longer has: both must notice.
+    RunLanPair(LAN_END_EARLY, &lan_host, &lan_guest);
+    CHECK(lan_host.reason == NR_DESYNC && lan_guest.reason == NR_DESYNC);
+
+    // Both abort and the host's word of it is lost: an abort all the same, and soon.
+    RunLanPair(LAN_ABORT_LOST, &lan_host, &lan_guest);
+    CHECK(lan_host.ended && lan_guest.ended && lan_host.reason == 0 && lan_guest.reason == 0);
+    CHECK(lan_guest.ms < 3900);                               // not the 4 s after which a silent peer counts as lost
+
     // The guest leaves after the last frame: the host keeps the finished mission.
     RunLanPair(LAN_END_QUIT, &lan_host, &lan_guest);
     CHECK(lan_host.frames == LAN_END_FRAME + 1 && !lan_host.ended && !lan_host.voided && lan_host.reason == 0);
@@ -1156,6 +1209,15 @@ static void LanStartReconfirm()
 
 // Holding a key must not stop a PC from answering the other one: every press is
 // noticed once, at once, without waiting for the release.
+static int held_key, held_second;
+static void ReadHeldKeys()
+{
+    std::memset(keyboard, 0, sizeof(int) * 256);
+    keyboard[held_key] = 1;
+    if (held_second) keyboard[held_second] = 1;
+}
+static void ReadNoKeys() { std::memset(keyboard, 0, sizeof(int) * 256); }
+
 static void LanHeldKeys()
 {
     NET_SOCKET s = NET_Open(0);
@@ -1168,6 +1230,7 @@ static void LanHeldKeys()
     {
         Reset(2); SetupHudScreen();
         NETG_TestAttach(s, &nowhere, 1, 1, NETG_HOST);
+        netg_test_read_keys = ReadNoKeys;
         NETG_MissionBegin();
         int event, arg;
         NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
@@ -1188,9 +1251,19 @@ static void LanHeldKeys()
             CHECK(event == NE_NONE);
         }
         // A key that is already down when the mission starts doesn't count.
-        keyboard[k.key] = 1; if (k.second) keyboard[k.second] = 1;
-        NETG_MissionBegin(); NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
-        CHECK(event == NE_NONE);
+        // (Do_Game clears the keyboard state around NETG_MissionBegin.)
+        held_key = k.key; held_second = k.second;
+        netg_test_read_keys = ReadHeldKeys;
+        KBD_Clear(); NETG_MissionBegin(); KBD_Clear();
+        for (int frame = 0; frame < 5; frame++)
+        {
+            NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
+            CHECK(event == NE_NONE);
+            ReadHeldKeys();
+        }
+        ReadNoKeys(); NETG_PollKeys(); ReadHeldKeys(); NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
+        CHECK(event == NE_PAUSE && arg == k.event_arg);           // but pressing it again does
+        netg_test_read_keys = NULL;
         NETG_TestDetach();
     }
     NET_Close(s); KBD_Clear();
@@ -1213,6 +1286,14 @@ static void LanDataFiles()
         CHECK(NETG_TestDataCrc() == crc);
         WriteFile("file0001.glb", "other");
         CHECK(NETG_TestDataCrc() != crc);
+    }
+    if (geteuid() != 0 && FileHas("FILE0001.GLB", "other"))
+    {
+        // A lowercase file that can't be read hides the uppercase one from the game.
+        CHECK(chmod("file0001.glb", 0) == 0);
+        uint32_t crc = NETG_TestDataCrc();
+        WriteFile("FILE0001.GLB", "again");
+        CHECK(NETG_TestDataCrc() == crc);
     }
     unlink("FILE0001.GLB"); unlink("file0001.glb");
     CHECK(chdir(old_dir) == 0 && rmdir(dir) == 0);
@@ -1250,6 +1331,12 @@ static void LanGuestRefusal()
     CHECK(!NETG_TestGuestMsg(&bye, &b, &shown));
     NETG_TestDetach();
 
+    // Mission starts: a copy of the last one is confirmed, older ones are ignored.
+    CHECK(NETG_TestStartIsNew(5, 6, 1) == 2 && NETG_TestStartIsNew(5, 5, 1) == 1);
+    CHECK(NETG_TestStartIsNew(5, 4, 1) == 0 && NETG_TestStartIsNew(5, 1, 1) == 0);
+    CHECK(NETG_TestStartIsNew(5, 1, 0) == 2 && NETG_TestStartIsNew(0, 1, 1) == 2);    // another host, or the first one
+    CHECK(NETG_TestStartIsNew(0xFFFFFFFFu, 1, 1) == 2);
+
     // Back from a mission: an old mission start is dropped, a goodbye still counts.
     NET_SOCKET h = NET_Open(0), g = NET_Open(0);
     NET_ADDR host = { 0x7F000001u, (uint16_t)NET_LocalPort(h) }, guest = { 0x7F000001u, (uint16_t)NET_LocalPort(g) }, from;
@@ -1276,8 +1363,9 @@ static void LanGuestRefusal()
 // Player 2 vanished in the hangar, leaving requests behind. A new guest who keeps
 // asking must get the place soon, not hold it open for the one who left. If the
 // host no longer counts on that one (counted = false), the new guest isn't even
-// turned away: the old requests are worth nothing.
-static void LanVanishedGuest(bool counted)
+// turned away: the old requests are worth nothing. With chatty, the other one is
+// still there and says hello, but never confirms the mission.
+static void LanVanishedGuest(bool counted, bool chatty = false)
 {
     NET_SOCKET h = NET_Open(0), ghost = NET_Open(0);
     NET_ADDR host = { 0x7F000001u, (uint16_t)NET_LocalPort(h) }, gone = { 0x7F000001u, (uint16_t)NET_LocalPort(ghost) };
@@ -1301,10 +1389,15 @@ static void LanVanishedGuest(bool counted)
         NET_SOCKET g = NET_Open(0);
         NET_ADDR from;
         int refused = 0;
-        uint32_t session = 0, t = SDL_GetTicks(), asked = 0;
+        uint32_t session = 0, t = SDL_GetTicks(), asked = 0, ghost_asked = 0;
         while (SDL_GetTicks() - t < 8000)
         {
-            if (!session && SDL_GetTicks() - asked > 200)          // more often than the place expires
+            if (chatty && SDL_GetTicks() - ghost_asked > 400)
+            {
+                NET_Send(ghost, &host, buf, len);
+                ghost_asked = SDL_GetTicks();
+            }
+            if (!session && SDL_GetTicks() - asked > (chatty ? 20u : 200u))   // more often than the place expires
             {
                 NET_Send(g, &host, buf, len);
                 asked = SDL_GetTicks();
@@ -1333,7 +1426,7 @@ static void LanVanishedGuest(bool counted)
         NETG_TestGuest(NULL);                                     // no player 2 at all
     uint32_t t = SDL_GetTicks();
     CHECK(NETG_HostPrepareMission() == 1);
-    CHECK(SDL_GetTicks() - t < 3000);
+    CHECK(SDL_GetTicks() - t < (chatty ? 8000u : 3000u));
     int status = 0;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
     if (WEXITSTATUS(status))
@@ -1362,7 +1455,7 @@ static void RunLanTests()
     LanDataFiles();
     LanTwoProcess();
     LanHostHandshake();
-    LanVanishedGuest(true); LanVanishedGuest(false);         // need the handshake's data checksum
+    LanVanishedGuest(true); LanVanishedGuest(false); LanVanishedGuest(true, true);         // need the handshake's data checksum
     std::puts("PASS a guest who vanished between missions soon loses its place to one who is there");
 #endif
 }
