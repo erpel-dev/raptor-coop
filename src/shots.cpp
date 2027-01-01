@@ -55,6 +55,10 @@ SHOTS_Clear(
     // The last one keeps next = NULL: SHOTS_Get returns NULL when all are in use.
     for (loop = 0; loop < MAX_SHOTS - 1; loop++)
         shots[loop].next = &shots[loop + 1];
+
+    // No weapon is still cooling down from the mission before.
+    for (loop = 0; loop <= LAST_WEAPON; loop++)
+        memset(shot_lib[loop].cur_shoot, 0, sizeof(shot_lib[loop].cur_shoot));
 }
 
 /*-------------------------------------------------------------------------*

@@ -172,8 +172,8 @@ overrides only its own setting, so `-name Alice` keeps a saved `LanMode`.
   meant for a local network, not the internet. Each frame of input delay is about
   43 ms; raise `LanDelay` only if play stutters on Wi-Fi.
 - **Problems:** if the connection drops or the two games ever disagree (they compare
-  a checksum of the game state twice a second), the mission ends on both PCs with a
-  message. The host keeps its campaign and the guest rejoins at the next mission.
+  a checksum of the game state twice a second, and once more before a finished
+  mission counts), the mission ends on both PCs with a message. The host keeps its campaign and the guest rejoins at the next mission.
 - **Not yet supported:** more than two players, joining a mission already
   running, and recording demos of LAN games.
 

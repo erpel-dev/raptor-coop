@@ -31,6 +31,9 @@ typedef struct
     uint32_t hash_slot[LS_RING];     // which frame each hash slot holds
     uint32_t send_hash_frame, send_hash;
     uint32_t peer_hash_frame, peer_hash;  // a peer hash we can't check yet
+    uint32_t final;              // last frame of the local mission, 0 while it runs
+    uint32_t peer_final;         // same for the peer
+    int peer_saw_final;          // the peer knows that our mission ended
     int desync;
     uint32_t desync_frame;
     uint32_t last_recv_ms;
@@ -53,6 +56,10 @@ void LS_Records(const LOCKSTEP *ls, NETP_REC out[2]);
 
 /* The current frame has been simulated; `hash` is the state after it. */
 void LS_Advance(LOCKSTEP *ls, uint32_t hash);
+
+/* The mission is complete: the last simulated frame was its final one. From now
+ * on packets carry its hash, and a peer that ends differently is a desync. */
+void LS_Finish(LOCKSTEP *ls);
 
 /* Build the input packet to send now (unacknowledged records + ack + hash). */
 void LS_MakeInput(LOCKSTEP *ls, NETP_MSG *msg, uint32_t session, uint32_t now_ms);

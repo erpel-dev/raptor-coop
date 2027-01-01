@@ -71,6 +71,7 @@ static int queued_event, queued_arg;
 static uint32_t last_send_ms;
 static uint32_t last_pause_frame;
 static int last_pause_final = -1;
+static int peer_left_mission;        // the guest is back to asking for the next mission
 static int marker_color;
 
 #define CONNECT_TIMEOUT_MS   30000   // first contact in a mission (map loading)
@@ -96,6 +97,7 @@ static uint32_t play_timeout(void) { return PLAY_TIMEOUT_MS; }
 static uint32_t connect_timeout(void) { return CONNECT_TIMEOUT_MS; }
 #endif
 #define STALL_BANNER_MS      400
+#define END_LINGER_MS        1000    // keep answering a peer that may have missed our ending
 
 /* Raise this whenever a change makes the same inputs play out differently, or
  * changes the mission start message: both PCs must agree on it to connect. */
@@ -985,6 +987,7 @@ NETG_MissionBegin(
     last_send_ms = 0;
     last_pause_frame = 0;
     last_pause_final = -1;
+    peer_left_mission = 0;
     marker_color = palette ? GFX_Remap(palette, 63, 63, 63) : 255;
 }
 
@@ -1086,7 +1089,8 @@ static void
 send_pause(
     uint32_t frame,
     int state,
-    int prompt
+    int prompt,
+    int left
 )
 {
     NETP_MSG m;
@@ -1096,7 +1100,19 @@ send_pause(
     m.u.pause.frame = frame;
     m.u.pause.state = (uint8_t)state;
     m.u.pause.prompt = (uint8_t)prompt;
+    m.u.pause.left = (uint8_t)left;
     send_msg(&peer, &m);
+}
+
+/* The peer still waits in a pause we have already left: repeat our decision.
+ * Repeats are never answered, or both PCs would go on answering each other. */
+static void
+answer_old_pause(
+    const NETP_PAUSE *p
+)
+{
+    if (!p->left && p->frame == last_pause_frame && last_pause_final >= 0)
+        send_pause(last_pause_frame, last_pause_final, p->prompt, 1);
 }
 
 static int
@@ -1134,13 +1150,13 @@ pump(
         case NM_BYE:
             return m.u.bye.reason == NR_DESYNC ? NR_DESYNC : NR_QUIT;
         case NM_PAUSE:
-            // The peer still waits on the pause we've already left: repeat our decision.
-            if (m.u.pause.frame == last_pause_frame && last_pause_final >= 0 && m.u.pause.state != last_pause_final)
-                send_pause(last_pause_frame, last_pause_final, m.u.pause.prompt);
+            answer_old_pause(&m.u.pause);
             break;
         case NM_HELLO:
             // A new guest while one is playing: refuse; the same guest reconnecting: welcome.
             handle_hello(&m, &from);
+            if (have_peer && NET_SameAddr(&from, &peer))
+                peer_left_mission = 1;       // guests say hello only between missions
             break;
         case NM_START:
             // The host still sends this mission: our confirmations were lost. Confirm again,
@@ -1212,6 +1228,8 @@ pause_loop(
                 else if (peer_state == NP_RESUME && state == NP_PAUSED)
                     state = NP_RESUME;
             }
+            else if (m.type == NM_PAUSE)
+                answer_old_pause(&m.u.pause);       // we already paused again
         }
         if (now_ms() - ls.last_recv_ms > play_timeout())
         {
@@ -1233,7 +1251,7 @@ pause_loop(
 
         if (now_ms() - last_tx > 50)
         {
-            send_pause(frame, state, prompt);
+            send_pause(frame, state, prompt, 0);
             send_input();                           // keeps the peer's records flowing
             last_tx = now_ms();
         }
@@ -1242,7 +1260,7 @@ pause_loop(
         {
             if (!decided_at)
                 decided_at = now_ms();
-            send_pause(frame, state, prompt);
+            send_pause(frame, state, prompt, 0);
             if (now_ms() - decided_at > 150)
                 break;
         }
@@ -1286,6 +1304,8 @@ NETG_FrameInput(
     {
         if ((reason = pump()) != 0)
             return fail(reason);
+        if (ls.peer_final && ls.frame > ls.peer_final)
+            return fail(NR_DESYNC);      // the peer's mission ended, ours goes on
         if (LS_Ready(&ls))
             break;
         if (now_ms() - last_send_ms >= RESEND_MS)
@@ -1335,14 +1355,77 @@ NETG_FrameEnd(
     return 0;
 }
 
-void
-NETG_MissionEnd(
+/* Wait until the other PC has finished the mission too and both final states
+ * are compared. Returns a NETP_REASON, or 0 when both agree. */
+static int
+final_check(
     void
 )
 {
+    uint32_t start = now_ms(), seen_at = 0;
+    int reason;
+
+    LS_Finish(&ls);
+    send_input();
+    for (;;)
+    {
+        if ((reason = pump()) != 0)
+            return reason;
+        if (peer_left_mission)
+            return 0;
+        if (ls.peer_final)
+        {
+            if (!seen_at)
+            {
+                seen_at = now_ms() | 1;
+                send_input();                // tell the peer that we saw it end
+            }
+            if (ls.peer_saw_final || now_ms() - seen_at > END_LINGER_MS)
+                break;
+        }
+        if (now_ms() - last_send_ms >= RESEND_MS)
+            send_input();
+        if (now_ms() - start > STALL_BANNER_MS)
+        {
+            show_banner("WAITING FOR THE OTHER PLAYER - " KEY_ESC " = LEAVE");
+            if (esc_pressed())
+            {
+                for (int i = 0; i < 5; i++)
+                    send_simple(NM_BYE, NR_QUIT);
+                return NR_QUIT;
+            }
+        }
+        else
+            I_GetEvent();
+        SDL_Delay(1);
+    }
+    for (int i = 0; i < 3; i++)              // so the peer needn't linger for us
+        send_input();
+    return 0;
+}
+
+int
+NETG_MissionEnd(
+    int completed
+)
+{
+    int reason = 0;
+
     if (!active)
-        return;
-    // Let the peer finish its last frames: keep answering for a moment.
+        return 0;
+    if (completed && !end_reason)
+    {
+        reason = final_check();
+        if (reason == NR_DESYNC)
+            fail(reason);
+        else if (reason && netg_mode == NETG_HOST)
+            drop_peer();                     // gone after the last frame: the mission still counts
+        else if (reason)
+            end_reason = reason;
+        active = 0;
+        return reason == NR_DESYNC;
+    }
+    // Aborted: let the peer leave too, keep answering for a moment.
     uint32_t t = now_ms();
     while (now_ms() - t < 300 && !end_reason)
     {
@@ -1352,6 +1435,7 @@ NETG_MissionEnd(
         SDL_Delay(2);
     }
     active = 0;
+    return 0;
 }
 
 #ifdef RAPTOR_TESTING

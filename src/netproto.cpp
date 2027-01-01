@@ -131,12 +131,14 @@ NETP_Encode(
         put32(&b, in->hash);
         put32(&b, in->send_ms);
         put32(&b, in->echo_ms);
+        put8(&b, in->ended);
         break;
     }
     case NM_PAUSE:
         put32(&b, m->u.pause.frame);
         put8(&b, m->u.pause.state);
         put8(&b, m->u.pause.prompt);
+        put8(&b, m->u.pause.left);
         break;
     case NM_BYE:
         put8(&b, m->u.bye.reason);
@@ -227,13 +229,17 @@ NETP_Decode(
         in->hash = get32(&b);
         in->send_ms = get32(&b);
         in->echo_ms = get32(&b);
+        in->ended = (uint8_t)get8(&b);
+        if (in->ended > (NF_ENDED | NF_SAW_END))
+            return 0;
         break;
     }
     case NM_PAUSE:
         m->u.pause.frame = get32(&b);
         m->u.pause.state = (uint8_t)get8(&b);
         m->u.pause.prompt = (uint8_t)get8(&b);
-        if (m->u.pause.state > NP_ABORT)
+        m->u.pause.left = (uint8_t)get8(&b);
+        if (m->u.pause.state > NP_ABORT || m->u.pause.left > 1)
             return 0;
         break;
     case NM_BYE:

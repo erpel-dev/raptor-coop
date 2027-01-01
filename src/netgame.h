@@ -42,7 +42,9 @@ void NETG_MissionBegin(void);           // after RAP_InitPlayers(2)
 int NETG_FrameInput(int sample);
 void NETG_QueueEvent(int event, int arg);
 int NETG_FrameEnd(void);                // after the frame's logic; 1 = end the mission
-void NETG_MissionEnd(void);
+/* After the last frame. completed = the mission ran to its end: both PCs then
+ * compare their final state before it counts. 1 = they differ, so it doesn't. */
+int NETG_MissionEnd(int completed);
 
 /* Why the last LAN mission ended early (NETP_REASON), 0 if it didn't. */
 int NETG_EndReason(void);

@@ -1322,7 +1322,11 @@ Do_Game(
         }
     } while (!end_wave);
     
-    NETG_MissionEnd();      // LAN: keep answering until the other PC has its last frames
+    if (NETG_MissionEnd(!rval))     // LAN: both PCs must agree on how the mission ended
+    {
+        plr.score = start_score;
+        rval = 1;
+    }
     
     GFX_FadeOut(0, 0, 0, 32);
 

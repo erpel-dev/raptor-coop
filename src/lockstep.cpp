@@ -109,6 +109,29 @@ LS_Advance(
     ls->frame = f + 1;
 }
 
+static void
+check_final(
+    LOCKSTEP *ls
+)
+{
+    if (ls->final && ls->peer_final && ls->final != ls->peer_final && !ls->desync)
+    {
+        ls->desync = 1;
+        ls->desync_frame = ls->final < ls->peer_final ? ls->final : ls->peer_final;
+    }
+}
+
+void
+LS_Finish(
+    LOCKSTEP *ls
+)
+{
+    ls->final = ls->frame - 1;
+    ls->send_hash_frame = ls->final;
+    ls->send_hash = ls->hash[SLOT(ls->final)];
+    check_final(ls);
+}
+
 void
 LS_MakeInput(
     LOCKSTEP *ls,
@@ -135,6 +158,7 @@ LS_MakeInput(
     in->have = ls->remote_have;
     in->hash_frame = ls->send_hash_frame;
     in->hash = ls->send_hash;
+    in->ended = (uint8_t)((ls->final ? NF_ENDED : 0) | (ls->peer_final ? NF_SAW_END : 0));
     in->send_ms = now_ms ? now_ms : 1;
     in->echo_ms = ls->peer_send_ms ? ls->peer_send_ms + (now_ms - ls->peer_send_at) : 0;
 }
@@ -177,6 +201,14 @@ LS_OnInput(
             ls->peer_hash = in->hash;
         }
     }
+
+    if ((in->ended & NF_ENDED) && in->hash_frame)
+    {
+        ls->peer_final = in->hash_frame;
+        check_final(ls);
+    }
+    if (in->ended & NF_SAW_END)
+        ls->peer_saw_final = 1;
 
     if (in->echo_ms && now_ms - in->echo_ms < 10000)
         ls->rtt_ms = now_ms - in->echo_ms;

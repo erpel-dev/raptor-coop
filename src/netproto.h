@@ -93,6 +93,13 @@ typedef struct
 
 typedef struct { uint32_t mission; } NETP_START_ACK;
 
+/* End of a completed mission: both PCs compare their last state before it counts. */
+typedef enum
+{
+    NF_ENDED = 1,               // the sender's mission ended on hash_frame, with hash
+    NF_SAW_END = 2              // the sender knows that the receiver's mission ended
+} NETP_ENDED;
+
 typedef struct
 {
     uint32_t first;             // frame of recs[0]
@@ -103,6 +110,7 @@ typedef struct
     uint32_t hash;
     uint32_t send_ms;           // sender clock, echoed back for ping
     uint32_t echo_ms;
+    uint8_t ended;              // NETP_ENDED bits
 } NETP_INPUT;
 
 typedef enum { NP_PAUSED, NP_RESUME, NP_ABORT } NETP_PAUSE_STATE;
@@ -112,6 +120,7 @@ typedef struct
     uint32_t frame;             // frame the pause started on (identifies it)
     uint8_t state;              // NETP_PAUSE_STATE
     uint8_t prompt;             // 1 = "abort mission?" prompt
+    uint8_t left;               // 1 = the sender has left this pause and repeats its decision
 } NETP_PAUSE;
 
 typedef struct { uint8_t reason; } NETP_BYE;

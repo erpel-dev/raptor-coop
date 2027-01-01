@@ -101,7 +101,7 @@ static void NetProtocol()
     std::memset(&m, 0, sizeof(m)); m.type = NM_INPUT; m.session = 0xFFFFFFFF;
     NETP_INPUT &in = m.u.input;
     in.first = 100; in.count = NETP_MAX_RECS; in.have = 99; in.hash_frame = 96; in.hash = 0xABCDEF01;
-    in.send_ms = 123456; in.echo_ms = 123000;
+    in.send_ms = 123456; in.echo_ms = 123000; in.ended = NF_ENDED | NF_SAW_END;
     for (int i = 0; i < NETP_MAX_RECS; i++)
     {
         in.recs[i].x = (int16_t)(-5 * i); in.recs[i].y = (int16_t)(300 + i); in.recs[i].pic = (int16_t)i;
@@ -110,10 +110,13 @@ static void NetProtocol()
     ProtoRoundTrip(m);
     CHECK(NETP_Decode(buf, NETP_Encode(&m, buf, sizeof(buf)), &out) && out.u.input.recs[15].x == -75
           && out.u.input.recs[15].arg == 215);
+    in.ended = 4;
+    CHECK(!NETP_Decode(buf, NETP_Encode(&m, buf, sizeof(buf)), &out));
+    in.ended = 0;
     in.count = NETP_MAX_RECS + 1;
     CHECK(NETP_Encode(&m, buf, sizeof(buf)) == 0);
 
-    std::memset(&m, 0, sizeof(m)); m.type = NM_PAUSE; m.u.pause.frame = 5; m.u.pause.state = NP_ABORT; m.u.pause.prompt = 1;
+    std::memset(&m, 0, sizeof(m)); m.type = NM_PAUSE; m.u.pause.frame = 5; m.u.pause.state = NP_ABORT; m.u.pause.prompt = 1; m.u.pause.left = 1;
     ProtoRoundTrip(m);
     m.u.pause.state = NP_ABORT + 1;
     CHECK(!NETP_Decode(buf, NETP_Encode(&m, buf, sizeof(buf)), &out));
@@ -504,7 +507,9 @@ static void LanInputRules()
 // Two real processes play a game against each other through the LAN module.
 
 #ifndef _WIN32
-enum LanScenario { LAN_PLAY, LAN_PAUSE, LAN_ABORT, LAN_PAUSE_ABORT, LAN_DESYNC, LAN_QUIT, LAN_VANISH, LAN_MUTED };
+enum LanScenario { LAN_PLAY, LAN_PAUSE, LAN_ABORT, LAN_PAUSE_ABORT, LAN_DESYNC, LAN_QUIT, LAN_VANISH, LAN_MUTED,
+                   LAN_PAUSE_LOST, LAN_REPAUSE_LOST, LAN_END_DESYNC, LAN_END_LOST, LAN_END_QUIT };
+static const int LAN_END_FRAME = 300;    // the LAN_END_* missions are complete after this frame
 
 static const int LAN_FRAMES = 640;
 
@@ -517,14 +522,24 @@ struct LanResult
     int specials;        // special-weapon events this PC sent
     int picks_applied;   // frames where a networked pick changed the special weapon
     int delay;
+    int voided;          // the mission was finished but doesn't count
     uint32_t hashes[LAN_FRAMES + 1];
     int16_t sent[LAN_FRAMES + 1][2];      // local ship position this PC sent at frame t
     int16_t pos[LAN_FRAMES + 1][2][2];    // both ships' positions after frame t's records
     uint8_t steer[LAN_FRAMES + 1][2];     // ship p alive and steerable at frame t
 };
 
-static int lan_role, lan_scenario, lan_pause_polls;
+static int lan_role, lan_scenario, lan_pause_polls, lan_outages;
 static uint32_t lan_pause_entered;
+
+static Uint32 EndOutage(Uint32, void *) { netg_test_drop = 0; return 0; }
+
+// Everything this PC sends is lost for a while.
+static void StartOutage(Uint32 ms)
+{
+    netg_test_drop = 100;
+    CHECK(SDL_AddTimer(ms, EndOutage, NULL));
+}
 
 static int LanPauseInput()
 {
@@ -533,6 +548,18 @@ static int LanPauseInput()
         lan_pause_entered = SDL_GetTicks();
     if (SDL_GetTicks() - lan_pause_entered < 80)
         return 0;
+    // Both resume by themselves, but the guest never hears the host's decision
+    // before the host has gone on.
+    if (lan_scenario == LAN_PAUSE_LOST || lan_scenario == LAN_REPAUSE_LOST)
+    {
+        if (lan_role == NETG_HOST && !lan_outages)
+        {
+            lan_outages++;
+            StartOutage(500);
+        }
+        lan_pause_entered = 0;                                // a later pause needs a new key press
+        return 1;
+    }
     // Only one PC answers; the other must follow it.
     if (lan_scenario == LAN_PAUSE)
         return lan_role == NETG_GUEST ? 1 : 0;
@@ -544,7 +571,7 @@ static int LanPauseInput()
 static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario, LanResult *res)
 {
     std::memset(res, 0, sizeof(*res));
-    lan_role = role; lan_scenario = scenario; lan_pause_polls = 0; lan_pause_entered = 0;
+    lan_role = role; lan_scenario = scenario; lan_pause_polls = 0; lan_pause_entered = 0; lan_outages = 0;
     Reset(2); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear(); BONUS_Clear(); SetupHudScreen();
     OBJS_Add(S_FORWARD_GUNS);
     for (int t : { S_FORWARD_GUNS, S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB })
@@ -595,6 +622,13 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
         }
         if (scenario == LAN_PAUSE && role == NETG_HOST && t == 200)
             NETG_QueueEvent(NE_PAUSE, 0);
+        if (scenario == LAN_PAUSE_LOST && role == NETG_HOST && t == 200)
+            NETG_QueueEvent(NE_PAUSE, 0);
+        if (scenario == LAN_REPAUSE_LOST && role == NETG_HOST && (t == 200 || t == 201))
+            NETG_QueueEvent(NE_PAUSE, 0);
+        // The guest lacks the host's input for its last frames when the host is done.
+        if (scenario == LAN_END_LOST && role == NETG_HOST && t == LAN_END_FRAME - 3)
+            StartOutage(800);
         if (scenario == LAN_ABORT && role == NETG_GUEST && t == 300)
             NETG_QueueEvent(NE_PAUSE, 1);
         if (scenario == LAN_PAUSE_ABORT && t == 300)          // same frame: host pauses, guest asks to abort
@@ -673,17 +707,27 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
         RAP_PaletteStuff();
         if (scenario == LAN_DESYNC && role == NETG_GUEST && t == 150)
             wrand();                                          // a planted divergence
+        if (scenario == LAN_END_DESYNC && role == NETG_GUEST && t == LAN_END_FRAME)
+            wrand();                                          // on the very last frame
         res->hashes[res->frames++] = RAP_StateHash();
         if (NETG_FrameEnd())
         {
             res->ended = 1;
             break;
         }
-        if (RAP_LivingPlayerCount() == 0)
+        if (RAP_LivingPlayerCount() == 0 || (scenario >= LAN_END_DESYNC && t == LAN_END_FRAME))
             break;
     }
-    if (!res->ended && !(role == NETG_GUEST && (scenario == LAN_QUIT || scenario == LAN_VANISH)))
-        NETG_MissionEnd();
+    if (scenario == LAN_END_QUIT && role == NETG_GUEST)
+    {
+        SDL_Delay(300);                                       // the host is waiting for our final state
+        netg_test_drop = netg_test_swap = 0;
+        NETG_Shutdown();
+    }
+    else if (!res->ended && !(role == NETG_GUEST && (scenario == LAN_QUIT || scenario == LAN_VANISH)))
+        res->voided = NETG_MissionEnd(1);
+    else if (res->ended)
+        NETG_MissionEnd(0);
     res->reason = NETG_EndReason();
     res->pause_polls = lan_pause_polls;
     IPT_PauseControl(0);
@@ -896,6 +940,35 @@ static void LanTwoProcess()
     for (int f = 0; f < 150; f++)
         CHECK(lan_host.hashes[f] == lan_guest.hashes[f]);
 
+    // Both resume at once and the host's decision is lost on the way: the guest
+    // must still get out of the pause, even if the host has paused again meanwhile.
+    for (LanScenario scenario : { LAN_PAUSE_LOST, LAN_REPAUSE_LOST })
+    {
+        RunLanPair(scenario, &lan_host, &lan_guest);
+        CHECK(!lan_host.ended && !lan_guest.ended && lan_host.reason == 0 && lan_guest.reason == 0);
+        CHECK(lan_host.frames == lan_guest.frames && lan_host.frames > 210);
+        CHECK(lan_outages == 1);
+        for (int f = 0; f < lan_host.frames; f++)
+            CHECK(lan_host.hashes[f] == lan_guest.hashes[f]);
+    }
+
+    // The games differ on the last frame only: the finished mission counts on neither PC.
+    RunLanPair(LAN_END_DESYNC, &lan_host, &lan_guest);
+    CHECK(lan_host.frames == LAN_END_FRAME + 1 && lan_guest.frames == LAN_END_FRAME + 1);
+    CHECK(lan_host.reason == NR_DESYNC && lan_guest.reason == NR_DESYNC);
+    // Found in the last frame itself if the peer's final state was already here, else right after it.
+    CHECK(lan_host.ended || lan_host.voided);
+    CHECK(lan_guest.ended || lan_guest.voided);
+
+    // The host finishes while the guest still lacks input: it waits, and both complete.
+    RunLanPair(LAN_END_LOST, &lan_host, &lan_guest);
+    CHECK(lan_host.frames == LAN_END_FRAME + 1 && lan_guest.frames == LAN_END_FRAME + 1);
+    CHECK(!lan_host.voided && !lan_guest.voided && lan_host.reason == 0 && lan_guest.reason == 0);
+
+    // The guest leaves after the last frame: the host keeps the finished mission.
+    RunLanPair(LAN_END_QUIT, &lan_host, &lan_guest);
+    CHECK(lan_host.frames == LAN_END_FRAME + 1 && !lan_host.ended && !lan_host.voided && lan_host.reason == 0);
+
     // Player 2 quits: the host ends at once with "other player left".
     RunLanPair(LAN_QUIT, &lan_host, &lan_guest);
     CHECK(lan_host.ended && lan_host.reason == NR_QUIT);
@@ -905,7 +978,7 @@ static void LanTwoProcess()
     RunLanPair(LAN_VANISH, &lan_host, &lan_guest);
     CHECK(lan_host.ended && lan_host.reason == NR_TIMEOUT);
     CHECK(SDL_GetTicks() - t0 < 8000);
-    std::puts("PASS two processes play over UDP with packet faults: identical state every frame; pause, abort, desync, quit and timeout all end cleanly on both");
+    std::puts("PASS two processes play over UDP with packet faults: identical state every frame; pause, abort, desync, quit, timeout and the final check all end cleanly on both");
 }
 #endif
 
@@ -1000,9 +1073,21 @@ static void MissionStateReset()
     CHECK(spark_delay == 0 && flare_delay == 0 && startfadeflag == 0 && fadecnt == 0);
     CHECK(Mission(true, false) != fresh);                        // the counters really matter
 
+    // A weapon fired just before an aborted mission is ready again in the next one.
+    Reset(2); FakeAssets(true);
+    OBJS_Add(S_DEATH_RAY); plr.sweapon = S_DEATH_RAY;
+    for (int mission = 0; mission < 2; mission++)
+    {
+        SHOTS_Clear();
+        players[0].buttons[0] = players[1].buttons[0] = 1;
+        RAP_UsePlayerWeapons();
+        CHECK(ShotsInList() == 2);                               // both ships fire at once
+    }
+    FakeAssets(false);
+
     BONUS_Clear(); SHOTS_Clear(); ANIMS_Clear(); ESHOT_Clear();
     palette = saved_pal; displayscreen = saved_screen;
-    std::puts("PASS every mission starts its simulation counters afresh, whatever ran before");
+    std::puts("PASS every mission starts its simulation counters and weapon cooldowns afresh, whatever ran before");
 }
 
 // ---------------------------------------------------------------------------
