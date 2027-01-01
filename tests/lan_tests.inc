@@ -26,6 +26,8 @@ uint32_t NETG_TestDataCrc(void);
 void NETG_TestSettings(int *mode, char *address, int *port, int *delay, char *name);
 void NETG_TestResetSettings(void);
 void NETG_TestVersion(char *out);
+void NETG_TestGuest(const NET_ADDR *target);
+int NETG_TestGuestMsg(const NETP_MSG *m, const NET_ADDR *from, int *refusal_shown);
 extern int wRandSeed;
 
 // ---------------------------------------------------------------------------
@@ -1138,6 +1140,112 @@ static void LanStartReconfirm()
     std::puts("PASS a guest already in the mission confirms the host's resent mission start");
 }
 
+// A refusal is shown but never ends the guest's search, and only hosts it has
+// asked have a say.
+static void LanGuestRefusal()
+{
+    const NET_ADDR a = { 0xC0A80101u, 7311 }, b = { 0xC0A80102u, 7311 };
+    NETP_MSG welcome = {}, refuse = {}, bye = {};
+    int shown;
+    welcome.type = NM_WELCOME; welcome.session = 5; welcome.u.welcome.player = 1;
+    refuse.type = NM_REFUSE; refuse.u.refuse.reason = NR_FULL;
+    std::memset(refuse.u.refuse.text, '\x01', NETP_TEXT_LEN);      // unprintable and unterminated
+    bye.type = NM_BYE;
+
+    // Joining one host by address: the others are ignored.
+    NETG_TestGuest(&a);
+    CHECK(!NETG_TestGuestMsg(&refuse, &b, &shown) && !shown);
+    CHECK(!NETG_TestGuestMsg(&welcome, &b, &shown));
+    CHECK(!NETG_TestGuestMsg(&refuse, &a, &shown) && shown);      // told why, still trying
+    CHECK(NETG_TestGuestMsg(&welcome, &a, &shown) && !shown);     // a place became free
+
+    // Searching: a busy host answers first, a free one still gets us.
+    NETG_TestGuest(NULL);
+    CHECK(!NETG_TestGuestMsg(&refuse, &a, &shown) && shown);
+    CHECK(NETG_TestGuestMsg(&welcome, &b, &shown) && !shown);
+    CHECK(NETG_TestGuestMsg(&refuse, &a, &shown));                // no longer any of a's business
+    CHECK(NETG_TestGuestMsg(&bye, &a, &shown));
+    CHECK(!NETG_TestGuestMsg(&refuse, &b, &shown) && shown);      // our host gave the place away
+    CHECK(NETG_TestGuestMsg(&welcome, &b, &shown));
+    CHECK(!NETG_TestGuestMsg(&bye, &b, &shown));
+    NETG_TestDetach();
+    std::puts("PASS a refused guest keeps trying, and only the hosts it asked can refuse or accept it");
+}
+
+#ifndef _WIN32
+// Player 2 vanished in the hangar, leaving requests behind. A new guest who keeps
+// asking must get the place soon, not hold it open for the one who left. If the
+// host no longer counts on that one (counted = false), the new guest isn't even
+// turned away: the old requests are worth nothing.
+static void LanVanishedGuest(bool counted)
+{
+    NET_SOCKET h = NET_Open(0), ghost = NET_Open(0);
+    NET_ADDR host = { 0x7F000001u, (uint16_t)NET_LocalPort(h) }, gone = { 0x7F000001u, (uint16_t)NET_LocalPort(ghost) };
+    NETP_MSG m, r;
+    uint8_t buf[NETP_MAX_PACKET];
+    std::memset(&m, 0, sizeof(m));
+    m.type = NM_HELLO;
+    NETG_TestVersion(m.u.hello.version);
+    m.u.hello.data_crc = NETG_TestDataCrc();
+    int len = NETP_Encode(&m, buf, sizeof(buf));
+    for (int i = 0; i < 20; i++)
+        NET_Send(ghost, &host, buf, len);
+    Reset(1); OBJS_Add(S_FORWARD_GUNS);
+
+    std::fflush(stdout); std::fflush(stderr);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    alarm(20);
+    if (pid == 0)
+    {
+        NET_SOCKET g = NET_Open(0);
+        NET_ADDR from;
+        int refused = 0;
+        uint32_t session = 0, t = SDL_GetTicks(), asked = 0;
+        while (SDL_GetTicks() - t < 8000)
+        {
+            if (!session && SDL_GetTicks() - asked > 200)          // more often than the place expires
+            {
+                NET_Send(g, &host, buf, len);
+                asked = SDL_GetTicks();
+            }
+            uint8_t in[NETP_MAX_PACKET];
+            int n = NET_Recv(g, &from, in, sizeof(in));
+            if (n > 0 && NETP_Decode(in, n, &r))
+            {
+                if (r.type == NM_REFUSE && r.u.refuse.reason == NR_FULL) refused++;
+                if (r.type == NM_WELCOME) session = r.session;
+                if (r.type == NM_START && session && r.session == session)
+                {
+                    NETP_MSG ack = {};
+                    ack.type = NM_START_ACK; ack.session = session; ack.u.start_ack.mission = r.u.start.mission;
+                    NET_Send(g, &host, in, NETP_Encode(&ack, in, sizeof(in)));
+                    _exit((refused > 0) == counted ? 0 : 21);
+                }
+            }
+            SDL_Delay(1);
+        }
+        _exit(22);
+    }
+    netg_headless = 1; netg_test_timeout_ms = 1000;
+    NETG_TestAttach(h, &gone, 0x1234, 7, NETG_HOST);
+    if (!counted)
+        NETG_TestGuest(NULL);                                     // no player 2 at all
+    uint32_t t = SDL_GetTicks();
+    CHECK(NETG_HostPrepareMission() == 1);
+    CHECK(SDL_GetTicks() - t < 3000);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    if (WEXITSTATUS(status))
+        std::fprintf(stderr, "scripted guest failed at step %d\n", WEXITSTATUS(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    alarm(0);
+    NETG_TestDetach();
+    netg_headless = 0; netg_test_timeout_ms = 0; netg_mode = NETG_OFF;
+    NET_Close(h); NET_Close(ghost);
+}
+#endif
+
 static void RunLanTests()
 {
     NetProtocol();
@@ -1148,8 +1256,11 @@ static void RunLanTests()
     LanSettings();
     MissionStateReset();
     LanStartReconfirm();
+    LanGuestRefusal();
 #ifndef _WIN32
     LanTwoProcess();
     LanHostHandshake();
+    LanVanishedGuest(true); LanVanishedGuest(false);         // need the handshake's data checksum
+    std::puts("PASS a guest who vanished between missions soon loses its place to one who is there");
 #endif
 }

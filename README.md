@@ -156,7 +156,8 @@ overrides only its own setting, so `-name Alice` keeps a saved `LanMode`.
 - **Joining:** the host plays as usual. At each mission start it shows *Waiting for
   player 2* with the address to join; Esc plays that mission alone. The guest goes
   straight to a connecting screen and joins at the host's next mission start, then
-  waits there between missions.
+  waits there between missions. If a host refuses, the guest sees why and keeps
+  trying; when searching the LAN, another host can still accept it.
 - **Controls:** each player uses their own PC's full single-player controls, so the
   shared-keyboard limits of local co-op don't apply. A white tick above a shield
   bar marks your own ship's side.

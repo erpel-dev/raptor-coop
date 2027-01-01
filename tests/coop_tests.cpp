@@ -1184,9 +1184,9 @@ int main()
     SoundRandomness(); ShotPool(); DetectorSale(); ModifierKeys(); AndroidBack();
     RunLanTests();
 #ifdef _WIN32
-    std::puts("All 31 co-op and LAN regression groups passed");
+    std::puts("All 32 co-op and LAN regression groups passed");
 #else
-    std::puts("All 33 co-op and LAN regression groups passed");
+    std::puts("All 35 co-op and LAN regression groups passed");
 #endif
     return 0;
 }

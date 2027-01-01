@@ -74,8 +74,18 @@ static int last_pause_final = -1;
 static int peer_left_mission;        // the guest is back to asking for the next mission
 static int marker_color;
 
+/* Guest between missions */
+static int guest_connected;          // a host has accepted us
+static int guest_searching;          // any host will do, not just guest_target
+static NET_ADDR guest_target;        // where to ask: one host, or the whole LAN
+static char guest_refusal[2][80];    // why a host turned us down, and its details
+static int guest_refused;
+static uint32_t guest_refused_ms;
+
 #define CONNECT_TIMEOUT_MS   30000   // first contact in a mission (map loading)
 #define PLAY_TIMEOUT_MS      10000
+#define START_TIMEOUT_MS     5000    // a guest that doesn't answer the mission start loses its place
+#define REFUSAL_SHOWN_MS     3000    // hosts repeat it at every try, twice a second
 
 #ifdef RAPTOR_TESTING
 /* Test hooks: no drawing, injected pause keys, short timeouts, packet faults. */
@@ -91,10 +101,12 @@ static int fault_roll(void)
 }
 static uint32_t play_timeout(void) { return netg_test_timeout_ms ? netg_test_timeout_ms : PLAY_TIMEOUT_MS; }
 static uint32_t connect_timeout(void) { return netg_test_timeout_ms ? netg_test_timeout_ms : CONNECT_TIMEOUT_MS; }
+static uint32_t start_timeout(void) { return netg_test_timeout_ms ? netg_test_timeout_ms : START_TIMEOUT_MS; }
 #else
 #define netg_headless 0
 static uint32_t play_timeout(void) { return PLAY_TIMEOUT_MS; }
 static uint32_t connect_timeout(void) { return CONNECT_TIMEOUT_MS; }
+static uint32_t start_timeout(void) { return START_TIMEOUT_MS; }
 #endif
 #define STALL_BANNER_MS      400
 #define END_LINGER_MS        1000    // keep answering a peer that may have missed our ending
@@ -659,7 +671,8 @@ version_ok(
     return !strncmp(h->version, mine, NETP_VERSION_LEN - 1);
 }
 
-static void
+/* 1 = the sender is our player 2 (now or already). */
+static int
 handle_hello(
     const NETP_MSG *m,
     const NET_ADDR *from
@@ -673,7 +686,7 @@ handle_hello(
         r.type = NM_REFUSE;
         r.u.refuse.reason = NR_FULL;
         send_msg(from, &r);
-        return;
+        return 0;
     }
     if (!version_ok(&m->u.hello) || m->u.hello.data_crc != data_crc)
     {
@@ -683,7 +696,7 @@ handle_hello(
         net_version(mine);
         snprintf(r.u.refuse.text, sizeof(r.u.refuse.text), "HOST RUNS %s", mine);
         send_msg(from, &r);
-        return;
+        return 0;
     }
     if (!have_peer)
     {
@@ -699,6 +712,7 @@ handle_hello(
     r.u.welcome.player = 1;
     snprintf(r.u.welcome.name, sizeof(r.u.welcome.name), "%s", netg_name);
     send_msg(&peer, &r);
+    return 1;
 }
 
 static void
@@ -730,6 +744,12 @@ NETG_HostPrepareMission(
         return 0;
     }
 
+    // Requests that piled up while the host was in the hangar may be from guests
+    // long gone. Whoever still wants to join asks again within a moment.
+    while (recv_msg(&m, &from))
+        if (m.type == NM_BYE)
+            drop_peer();
+
     NET_ADDR me = { NET_LocalIPv4(), (uint16_t)netg_port };
     if (me.ip)
     {
@@ -752,8 +772,8 @@ NETG_HostPrepareMission(
         {
             if (m.type == NM_HELLO)
             {
-                handle_hello(&m, &from);
-                start_since = 0;
+                if (handle_hello(&m, &from))
+                    start_since = 0;         // player 2 is there; others don't keep its place
             }
             else if (m.type == NM_START_ACK && m.u.start_ack.mission == mission_id)
             {
@@ -775,7 +795,7 @@ NETG_HostPrepareMission(
                 send_msg(&peer, &start);
                 last_start = now_ms();
             }
-            if (now_ms() - start_since > 5000)
+            if (now_ms() - start_since > start_timeout())
                 drop_peer();       // stopped answering; wait for a new HELLO
         }
 
@@ -809,26 +829,84 @@ play_wave_song(
     }
 }
 
+/* A host's answer while the guest waits between missions. */
+static void
+guest_lobby_msg(
+    const NETP_MSG *m,
+    const NET_ADDR *from,
+    char *result,
+    int result_cap
+)
+{
+    // Once connected only our host counts; before that, the one we asked for.
+    if (guest_connected ? !NET_SameAddr(from, &peer) : !guest_searching && !NET_SameAddr(from, &guest_target))
+        return;
+
+    if (m->type == NM_WELCOME)
+    {
+        // A renewed welcome (the host dropped us and took us back) updates the session.
+        peer = *from;
+        have_peer = 1;
+        session = m->session;
+        copy_name(peer_name, m->u.welcome.name);
+        guest_connected = 1;
+        guest_refused = 0;
+    }
+    else if (m->type == NM_REFUSE)
+    {
+        // Keep asking: the host may get a free place, and another one on the LAN may accept us.
+        int j = 0;
+        if (guest_connected)
+        {
+            guest_connected = 0;
+            drop_peer();
+        }
+        snprintf(guest_refusal[0], sizeof(guest_refusal[0]), "HOST REFUSED: %s", NETP_ReasonText(m->u.refuse.reason));
+        for (int i = 0; i < NETP_TEXT_LEN && m->u.refuse.text[i]; i++)
+            if (m->u.refuse.text[i] >= ' ' && m->u.refuse.text[i] < 127)
+                guest_refusal[1][j++] = m->u.refuse.text[i];
+        guest_refusal[1][j] = 0;
+        guest_refused = 1;
+        guest_refused_ms = now_ms();
+    }
+    else if (m->type == NM_BYE && guest_connected)
+    {
+        guest_connected = 0;
+        drop_peer();
+        snprintf(result, result_cap, "HOST LEFT THE GAME");
+    }
+}
+
+static int
+guest_refusal_shown(
+    void
+)
+{
+    return !guest_connected && guest_refused && now_ms() - guest_refused_ms < REFUSAL_SHOWN_MS;
+}
+
 void
 NETG_GuestMain(
     void
 )
 {
     NETP_MSG m, hello;
-    NET_ADDR from, target;
+    NET_ADDR from;
     char line2[96], result[96] = "";
     uint32_t last_hello = 0;
-    int connected = 0;
-    int searching = netg_address[0] == 0;
+
+    guest_connected = 0;
+    guest_refused = 0;
+    guest_searching = netg_address[0] == 0;
 
     if (!open_socket())
     {
         message_and_wait("LAN CO-OP: CAN'T OPEN A NETWORK SOCKET", NULL);
         EXIT_Clean();
     }
-    if (searching)
-        target = NET_BroadcastAddr((uint16_t)netg_port);
-    else if (!NET_ParseAddr(netg_address, (uint16_t)netg_port, &target))
+    if (guest_searching)
+        guest_target = NET_BroadcastAddr((uint16_t)netg_port);
+    else if (!NET_ParseAddr(netg_address, (uint16_t)netg_port, &guest_target))
     {
         message_and_wait("LAN CO-OP: UNKNOWN HOST ADDRESS", netg_address);
         EXIT_Clean();
@@ -847,29 +925,8 @@ NETG_GuestMain(
     {
         while (recv_msg(&m, &from))
         {
-            // A renewed welcome from our host (it dropped us and took us back) updates the session.
-            if (m.type == NM_WELCOME && (connected ? NET_SameAddr(&from, &peer) : (searching || NET_SameAddr(&from, &target))))
-            {
-                peer = from;
-                have_peer = 1;
-                session = m.session;
-                copy_name(peer_name, m.u.welcome.name);
-                connected = 1;
-            }
-            else if (m.type == NM_REFUSE && !connected)
-            {
-                char reason[80];
-                snprintf(reason, sizeof(reason), "HOST REFUSED: %s", NETP_ReasonText(m.u.refuse.reason));
-                message_and_wait(reason, m.u.refuse.text);
-                EXIT_Clean();
-            }
-            else if (m.type == NM_BYE && connected)
-            {
-                connected = 0;
-                drop_peer();
-                snprintf(result, sizeof(result), "HOST LEFT THE GAME");
-            }
-            else if (m.type == NM_START && connected)
+            guest_lobby_msg(&m, &from, result, sizeof(result));
+            if (m.type == NM_START && guest_connected)
             {
                 NETP_MSG ack;
                 memset(&ack, 0, sizeof(ack));
@@ -904,7 +961,7 @@ NETG_GuestMain(
                     snprintf(result, sizeof(result), "MISSION ENDED: %s", NETP_ReasonText(end_reason));
                     if (end_reason == NR_TIMEOUT || end_reason == NR_QUIT || end_reason == NR_DESYNC)
                     {
-                        connected = 0;
+                        guest_connected = 0;
                         drop_peer();
                     }
                 }
@@ -917,24 +974,27 @@ NETG_GuestMain(
         }
 
         // Keep saying hello while waiting, so a host that gave up on us takes us back.
-        if (now_ms() - last_hello > (connected ? 2000u : 500u))
+        if (now_ms() - last_hello > (guest_connected ? 2000u : 500u))
         {
-            send_msg(connected ? &peer : &target, &hello);
+            send_msg(guest_connected ? &peer : &guest_target, &hello);
             last_hello = now_ms();
         }
 
-        if (connected)
+        if (guest_connected)
         {
             snprintf(line2, sizeof(line2), "CONNECTED TO %s", peer_name);
             show_screen(line2, "WAITING FOR THE HOST TO START A MISSION", result[0] ? result : NULL, KEY_ESC " = QUIT");
         }
         else
         {
-            if (searching)
+            if (guest_searching)
                 snprintf(line2, sizeof(line2), "SEARCHING THE LAN ON PORT %d", netg_port);
             else
                 snprintf(line2, sizeof(line2), "CONNECTING TO %s", netg_address);
-            show_screen(line2, "THE HOST JOINS YOU AT ITS NEXT MISSION START", result[0] ? result : NULL, KEY_ESC " = QUIT");
+            if (guest_refusal_shown())
+                show_screen(line2, guest_refusal[0], guest_refusal[1], KEY_ESC " = QUIT");
+            else
+                show_screen(line2, "THE HOST JOINS YOU AT ITS NEXT MISSION START", result[0] ? result : NULL, KEY_ESC " = QUIT");
         }
         if (esc_pressed())
         {
@@ -1154,8 +1214,7 @@ pump(
             break;
         case NM_HELLO:
             // A new guest while one is playing: refuse; the same guest reconnecting: welcome.
-            handle_hello(&m, &from);
-            if (have_peer && NET_SameAddr(&from, &peer))
+            if (handle_hello(&m, &from))
                 peer_left_mission = 1;       // guests say hello only between missions
             break;
         case NM_START:
@@ -1363,7 +1422,7 @@ final_check(
 )
 {
     uint32_t start = now_ms(), seen_at = 0;
-    int reason;
+    int reason, seen = 0;
 
     LS_Finish(&ls);
     send_input();
@@ -1375,9 +1434,10 @@ final_check(
             return 0;
         if (ls.peer_final)
         {
-            if (!seen_at)
+            if (!seen)
             {
-                seen_at = now_ms() | 1;
+                seen = 1;
+                seen_at = now_ms();
                 send_input();                // tell the peer that we saw it end
             }
             if (ls.peer_saw_final || now_ms() - seen_at > END_LINGER_MS)
@@ -1440,6 +1500,21 @@ NETG_MissionEnd(
 
 #ifdef RAPTOR_TESTING
 void NETG_TestVersion(char *out) { net_version(out); }
+
+/* A guest asking one host (target) or any (NULL), and the answers it gets. */
+void NETG_TestGuest(const NET_ADDR *target)
+{
+    guest_connected = 0; guest_refused = 0; have_peer = 0;
+    guest_searching = target == NULL;
+    if (target) guest_target = *target;
+}
+int NETG_TestGuestMsg(const NETP_MSG *m, const NET_ADDR *from, int *refusal_shown)
+{
+    char result[96];
+    guest_lobby_msg(m, from, result, sizeof(result));
+    *refusal_shown = guest_refusal_shown();
+    return guest_connected;
+}
 
 void
 NETG_TestAttach(
