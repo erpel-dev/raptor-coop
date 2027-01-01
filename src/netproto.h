@@ -83,11 +83,22 @@ typedef struct
     int32_t diff[4];
     int32_t trainflag;
     int32_t fintrain;
+    // What the host's game really uses: picking another sector doesn't refresh
+    // these from diff[], and secret enemies are switched on only in cur_diff.
+    int32_t play_diff;          // curplr_diff
+    int32_t enemy_mask;         // cur_diff (EB_* bits)
     uint8_t nobjs;
     NETP_OBJ objs[NETP_MAX_OBJS];   // in inventory order (weapon cycling depends on it)
 } NETP_START;
 
 typedef struct { uint32_t mission; } NETP_START_ACK;
+
+/* End of a completed mission: both PCs compare their last state before it counts. */
+typedef enum
+{
+    NF_ENDED = 1,               // the sender's mission ended on hash_frame, with hash
+    NF_SAW_END = 2              // the sender knows that the receiver's mission ended
+} NETP_ENDED;
 
 typedef struct
 {
@@ -99,6 +110,7 @@ typedef struct
     uint32_t hash;
     uint32_t send_ms;           // sender clock, echoed back for ping
     uint32_t echo_ms;
+    uint8_t ended;              // NETP_ENDED bits
 } NETP_INPUT;
 
 typedef enum { NP_PAUSED, NP_RESUME, NP_ABORT } NETP_PAUSE_STATE;
@@ -108,6 +120,7 @@ typedef struct
     uint32_t frame;             // frame the pause started on (identifies it)
     uint8_t state;              // NETP_PAUSE_STATE
     uint8_t prompt;             // 1 = "abort mission?" prompt
+    uint8_t left;               // 1 = the sender has left this pause and repeats its decision
 } NETP_PAUSE;
 
 typedef struct { uint8_t reason; } NETP_BYE;

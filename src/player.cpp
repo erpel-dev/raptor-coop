@@ -3,6 +3,8 @@
 #include "input.h"
 #include "shots.h"
 #include "fx.h"
+#include "demo.h"
+#include "netgame.h"
 #include <string.h>
 
 Player players[MAX_PLAYERS];
@@ -127,6 +129,50 @@ RAP_PlayerIsLiving(
     return idx >= 0 && idx < num_players && players[idx].alive && players[idx].energy > 0;
 }
 
+/* The ship is on screen and obeys its pilot: a living one or, in single player,
+ * one that burns until it blows up (from the very frame that it was hit). */
+int
+RAP_PlayerFlies(
+    int idx
+)
+{
+    if (RAP_PlayerIsLiving(idx))
+        return 1;
+    return idx == 0 && num_players == 1 && !NETG_Active() && players[0].alive && players[0].draw;
+}
+
+/* Ships in the mission about to start. A LAN host who flies alone really does:
+ * the local co-op setting doesn't put a second ship on this PC. */
+int
+RAP_MissionPlayers(
+    void
+)
+{
+    if (NETG_Active())
+        return 2;
+    return coop_enabled && demo_mode != DEMO_PLAYBACK && netg_mode != NETG_HOST ? 2 : 1;
+}
+
+/* Backspace in the full version: a death ray and three shield pickups' worth of
+ * energy for every ship still flying, for the whole score. */
+void
+RAP_BackspaceCheat(
+    void
+)
+{
+    OBJS_Add(S_DEATH_RAY);
+    for (int i = 0; i < num_players; i++)
+    {
+        if (!RAP_PlayerIsLiving(i))
+            continue;
+        players[i].energy += 3 * (MAX_SHIELD / 4);
+        if (players[i].energy > MAX_SHIELD)
+            players[i].energy = MAX_SHIELD;
+    }
+    OBJS_SyncEnergyFromPlayers();
+    plr.score = 0;
+}
+
 int
 RAP_LivingPlayerCount(
     void
@@ -225,7 +271,7 @@ void RAP_UsePlayerWeapons(void)
     for (int pi = 0; pi < num_players; pi++)
     {
         Player *pl = &players[pi];
-        if (!pl->alive || pl->energy <= 0 || !pl->draw)
+        if (!pl->draw || !RAP_PlayerFlies(pi))
             continue;
 
         RAP_SyncPlayerGlobalsFrom(pi);

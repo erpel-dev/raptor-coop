@@ -103,6 +103,8 @@ NETP_Encode(
         for (i = 0; i < 4; i++) put32(&b, (uint32_t)s->diff[i]);
         put32(&b, (uint32_t)s->trainflag);
         put32(&b, (uint32_t)s->fintrain);
+        put32(&b, (uint32_t)s->play_diff);
+        put32(&b, (uint32_t)s->enemy_mask);
         put8(&b, s->nobjs);
         for (i = 0; i < s->nobjs; i++)
         {
@@ -129,12 +131,14 @@ NETP_Encode(
         put32(&b, in->hash);
         put32(&b, in->send_ms);
         put32(&b, in->echo_ms);
+        put8(&b, in->ended);
         break;
     }
     case NM_PAUSE:
         put32(&b, m->u.pause.frame);
         put8(&b, m->u.pause.state);
         put8(&b, m->u.pause.prompt);
+        put8(&b, m->u.pause.left);
         break;
     case NM_BYE:
         put8(&b, m->u.bye.reason);
@@ -195,6 +199,8 @@ NETP_Decode(
         for (i = 0; i < 4; i++) s->diff[i] = (int32_t)get32(&b);
         s->trainflag = (int32_t)get32(&b);
         s->fintrain = (int32_t)get32(&b);
+        s->play_diff = (int32_t)get32(&b);
+        s->enemy_mask = (int32_t)get32(&b);
         s->nobjs = (uint8_t)get8(&b);
         if (s->nobjs > NETP_MAX_OBJS || s->delay < 1 || s->delay > 6)  // LS_MAX_DELAY
             return 0;
@@ -223,13 +229,17 @@ NETP_Decode(
         in->hash = get32(&b);
         in->send_ms = get32(&b);
         in->echo_ms = get32(&b);
+        in->ended = (uint8_t)get8(&b);
+        if (in->ended > (NF_ENDED | NF_SAW_END))
+            return 0;
         break;
     }
     case NM_PAUSE:
         m->u.pause.frame = get32(&b);
         m->u.pause.state = (uint8_t)get8(&b);
         m->u.pause.prompt = (uint8_t)get8(&b);
-        if (m->u.pause.state > NP_ABORT)
+        m->u.pause.left = (uint8_t)get8(&b);
+        if (m->u.pause.state > NP_ABORT || m->u.pause.left > 1)
             return 0;
         break;
     case NM_BYE:

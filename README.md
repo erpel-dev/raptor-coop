@@ -154,15 +154,17 @@ The same settings live in `SETUP.INI` under `[Setup]` as `LanMode` (0 off, 1 hos
 overrides only its own setting, so `-name Alice` keeps a saved `LanMode`.
 
 - **Joining:** the host plays as usual. At each mission start it shows *Waiting for
-  player 2* with the address to join; Esc plays that mission alone. The guest goes
+  player 2* with the address to join; Esc plays that mission alone, with one ship
+  even if local co-op is on. The guest goes
   straight to a connecting screen and joins at the host's next mission start, then
-  waits there between missions.
+  waits there between missions. If a host refuses, the guest sees why and keeps
+  trying; when searching the LAN, another host can still accept it.
 - **Controls:** each player uses their own PC's full single-player controls, so the
   shared-keyboard limits of local co-op don't apply. A white tick above a shield
   bar marks your own ship's side.
 - **In a mission:** P or Start pauses both PCs and either player resumes. Esc or
   Back asks both players *Abort mission?*. Number keys pick the shared special
-  weapon on both PCs. F1 help and cheat keys are off.
+  weapon on both PCs. F1 help, cheat keys and god mode are off.
 - **Android:** Back stands for Esc and a tap for "press a key" on the LAN screens.
   Searching the LAN works on Wi-Fi (Raptor holds Android's multicast lock while
   LAN co-op is on); if it finds nothing, type the host's address in Setup. Android
@@ -172,8 +174,8 @@ overrides only its own setting, so `-name Alice` keeps a saved `LanMode`.
   meant for a local network, not the internet. Each frame of input delay is about
   43 ms; raise `LanDelay` only if play stutters on Wi-Fi.
 - **Problems:** if the connection drops or the two games ever disagree (they compare
-  a checksum of the game state twice a second), the mission ends on both PCs with a
-  message. The host keeps its campaign and the guest rejoins at the next mission.
+  a checksum of the game state twice a second, and once more before a finished
+  mission counts), the mission ends on both PCs with a message. The host keeps its campaign and the guest rejoins at the next mission.
 - **Not yet supported:** more than two players, joining a mission already
   running, and recording demos of LAN games.
 

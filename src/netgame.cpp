@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "SDL.h"
 #include "common.h"
 #include "rap.h"
@@ -12,10 +18,12 @@
 #include "kbdapi.h"
 #include "joyapi.h"
 #include "imsapi.h"
+#include "ptrapi.h"
 #include "gfxapi.h"
 #include "glbapi.h"
 #include "fileids.h"
 #include "objects.h"
+#include "enemy.h"
 #include "loadsave.h"
 #include "windows.h"
 #include "i_video.h"
@@ -72,15 +80,27 @@ static uint32_t last_pause_frame;
 static int last_pause_final = -1;
 static int marker_color;
 
+/* Guest between missions */
+static int guest_connected;          // a host has accepted us
+static int guest_searching;          // any host will do, not just guest_target
+static NET_ADDR guest_target;        // where to ask: one host, or the whole LAN
+static char guest_refusal[2][80];    // why a host turned us down, and its details
+static int guest_refused;
+static uint32_t guest_refused_ms;
+
 #define CONNECT_TIMEOUT_MS   30000   // first contact in a mission (map loading)
 #define PLAY_TIMEOUT_MS      10000
+#define START_TIMEOUT_MS     5000    // a guest that doesn't answer the mission start loses its place
+#define REFUSAL_SHOWN_MS     3000    // hosts repeat it at every try, twice a second
 
 #ifdef RAPTOR_TESTING
 /* Test hooks: no drawing, injected pause keys, short timeouts, packet faults. */
 int netg_headless;
 uint32_t netg_test_timeout_ms;
 int (*netg_test_pause_input)(void);      // 0 = nothing, 1 = a key, 2 = Esc
+void (*netg_test_read_keys)(void);       // what reading the real keyboard would do
 int netg_test_drop, netg_test_dup, netg_test_swap;   // percent of sent packets
+uint32_t netg_test_mute_until;                       // all packets until then are lost
 static uint32_t fault_seed = 99;
 static int fault_roll(void)
 {
@@ -89,12 +109,20 @@ static int fault_roll(void)
 }
 static uint32_t play_timeout(void) { return netg_test_timeout_ms ? netg_test_timeout_ms : PLAY_TIMEOUT_MS; }
 static uint32_t connect_timeout(void) { return netg_test_timeout_ms ? netg_test_timeout_ms : CONNECT_TIMEOUT_MS; }
+static uint32_t start_timeout(void) { return netg_test_timeout_ms ? netg_test_timeout_ms : START_TIMEOUT_MS; }
 #else
 #define netg_headless 0
 static uint32_t play_timeout(void) { return PLAY_TIMEOUT_MS; }
 static uint32_t connect_timeout(void) { return CONNECT_TIMEOUT_MS; }
+static uint32_t start_timeout(void) { return START_TIMEOUT_MS; }
 #endif
 #define STALL_BANNER_MS      400
+#define ABORT_WAIT_MS        2000
+#define END_LINGER_MS        1000    // keep answering a peer that may have missed our ending
+
+/* Raise this whenever a change makes the same inputs play out differently, or
+ * changes the mission start message: both PCs must agree on it to connect. */
+#define NETG_RULES           2
 #define RESEND_MS            30
 
 /* ======================================================================== */
@@ -203,6 +231,10 @@ NETG_LoadPrefs(
         INI_GetPreference("Setup", "LanName", buf, sizeof(buf), "PILOT");
         copy_name(netg_name, buf);
     }
+
+    // A per-PC setting that changes the game, like the cheat keys: off in LAN co-op.
+    if (netg_mode != NETG_OFF)
+        godmode = 0;
 }
 
 /* ======================================================================== */
@@ -227,24 +259,23 @@ crc32_update(
 
 static FILE *
 open_glb(
-    const char *upper,
-    const char *lower
+    int num
 )
 {
+    // The same places in the same order as GLB_OpenFile: with several copies
+    // around, this must read the one the game runs on.
     char path[1024];
-    FILE *f = fopen(upper, "rb");
-    if (!f) f = fopen(lower, "rb");
-    if (!f)
+    for (int external = 0; external < 2; external++)
     {
-        snprintf(path, sizeof(path), "%s%s", RAP_GetPath(), upper);
-        f = fopen(path, "rb");
+        const char *dir = external ? RAP_GetPath() : "";
+        snprintf(path, sizeof(path), "%sfile%04d.glb", dir, num);
+        if (access(path, 0))                 // only its absence makes the uppercase name count
+            snprintf(path, sizeof(path), "%sFILE%04d.GLB", dir, num);
+        FILE *f = fopen(path, "rb");
+        if (f)
+            return f;
     }
-    if (!f)
-    {
-        snprintf(path, sizeof(path), "%s%s", RAP_GetPath(), lower);
-        f = fopen(path, "rb");
-    }
-    return f;
+    return NULL;
 }
 
 static uint32_t
@@ -252,16 +283,12 @@ game_data_crc(
     void
 )
 {
-    static const char *names[5][2] = {
-        { "FILE0000.GLB", "file0000.glb" }, { "FILE0001.GLB", "file0001.glb" },
-        { "FILE0002.GLB", "file0002.glb" }, { "FILE0003.GLB", "file0003.glb" },
-        { "FILE0004.GLB", "file0004.glb" } };
     static uint8_t chunk[65536];
     uint32_t crc = 0;
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 6; i++)          // as many as GLB_InitSystem looks for
     {
-        FILE *f = open_glb(names[i][0], names[i][1]);
+        FILE *f = open_glb(i);
         uint8_t present = f ? 1 : 0;
         crc = crc32_update(crc, &present, 1);
         if (!f)
@@ -322,7 +349,7 @@ open_socket(
     return 1;
 }
 
-static void
+static int
 send_msg(
     const NET_ADDR *to,
     NETP_MSG *m
@@ -331,19 +358,19 @@ send_msg(
     uint8_t buf[NETP_MAX_PACKET];
     int len = NETP_Encode(m, buf, sizeof(buf));
     if (len <= 0)
-        return;
+        return 0;
 #ifdef RAPTOR_TESTING
     static uint8_t held[NETP_MAX_PACKET];
     static int held_len;
     static NET_ADDR held_to;
-    if (netg_test_drop && fault_roll() < netg_test_drop)
-        return;
+    if (SDL_GetTicks() < netg_test_mute_until || (netg_test_drop && fault_roll() < netg_test_drop))
+        return 1;
     if (netg_test_swap && !held_len && fault_roll() < netg_test_swap)
     {
         memcpy(held, buf, (size_t)len);      // send after the next packet: reordered
         held_len = len;
         held_to = *to;
-        return;
+        return 1;
     }
     NET_Send(sock, to, buf, len);
     if (netg_test_dup && fault_roll() < netg_test_dup)
@@ -353,8 +380,9 @@ send_msg(
         NET_Send(sock, &held_to, held, held_len);
         held_len = 0;
     }
+    return 1;
 #else
-    NET_Send(sock, to, buf, len);
+    return NET_Send(sock, to, buf, len) > 0;
 #endif
 }
 
@@ -374,6 +402,47 @@ send_simple(
     send_msg(&peer, &m);
 }
 
+/* The last mission, for a peer that still waits for our part of its ending after
+ * we have left it (ls and the last pause keep their contents until the next one). */
+static NET_ADDR last_peer;
+static uint32_t last_session, last_tag;
+
+static void
+answer_last_mission(
+    const NETP_MSG *m
+)
+{
+    NETP_MSG r;
+
+    memset(&r, 0, sizeof(r));
+    if (m->type == NM_PAUSE)
+    {
+        if (m->u.pause.left || m->u.pause.frame != last_pause_frame || last_pause_final < 0)
+            return;
+        r.type = NM_PAUSE;
+        r.session = last_tag;
+        r.u.pause = m->u.pause;
+        r.u.pause.state = (uint8_t)last_pause_final;
+        r.u.pause.left = 1;
+    }
+    else if (ls.desync)
+    {
+        r.type = NM_BYE;
+        r.session = last_session;
+        r.u.bye.reason = NR_DESYNC;
+    }
+    else
+    {
+        // No answer to a peer that knows how our mission ended: if it has left
+        // as well, the two would go on answering each other.
+        if (!ls.final || (m->u.input.ended & NF_SAW_END))
+            return;
+        LS_OnInput(&ls, &m->u.input, now_ms());
+        LS_MakeInput(&ls, &r, last_tag, now_ms());
+    }
+    send_msg(&last_peer, &r);
+}
+
 /* Next datagram from the current peer for this session (or a HELLO). */
 static int
 recv_msg(
@@ -391,6 +460,12 @@ recv_msg(
             continue;
         if (m->type == NM_HELLO || m->type == NM_WELCOME || m->type == NM_REFUSE)
             return 1;                         // session not settled yet
+        if (!active && last_tag && (m->type == NM_INPUT || m->type == NM_PAUSE)
+            && m->session == last_tag && NET_SameAddr(from, &last_peer))
+        {
+            answer_last_mission(m);
+            continue;
+        }
         if (!have_peer || !NET_SameAddr(from, &peer))
             continue;
         if (m->type == NM_INPUT || m->type == NM_PAUSE)
@@ -475,12 +550,48 @@ show_banner(
     GFX_DisplayUpdate();
 }
 
+/* Keys are read without waiting for their release: the other PC depends on this
+ * one to keep answering. Each press counts once, however long it lasts. */
+static int esc_held, abort_held, pause_held;
+static int keys_fresh;               // the next poll only notes which keys are down already
+
+static int esc_down(void) { return KBD_Key(SC_ESC) || JOY_GetButton(JOYBACK); }
+static int abort_down(void) { return esc_down() || (KBD_Key(SC_X) && KBD_Key(SC_ALT)); }
+static int pause_down(void) { return KBD_Key(SC_P) || JOY_GetButton(JOYSTART); }
+
 static int
-esc_pressed(
+newly_down(
+    int *held,
+    int down
+)
+{
+    int pressed = down && !*held;
+    *held = down;
+    return pressed;
+}
+
+static int esc_pressed(void) { return newly_down(&esc_held, esc_down()); }
+
+/* Keys that are down now don't count until they are pressed again. */
+static void
+ignore_held_keys(
     void
 )
 {
-    return KBD_IsKey(SC_ESC) || JOY_IsKey(JOYBACK);
+    esc_held = esc_down();
+    abort_held = abort_down();
+    pause_held = pause_down();
+}
+
+static int
+any_key_down(
+    void
+)
+{
+    for (int i = 0; i < 256; i++)
+        if (KBD_Key(i))
+            return 1;
+    return JOY_GetInput() || mouseb1 || mouseb2 || mouseb3;
 }
 
 static void
@@ -489,11 +600,12 @@ wait_key_release(
 )
 {
     uint32_t t = now_ms();
-    while (IMS_IsAck() && now_ms() - t < 3000)
+    while ((IMS_IsAck() || any_key_down()) && now_ms() - t < 3000)
     {
         I_GetEvent();
         SDL_Delay(5);
     }
+    ignore_held_keys();
     KBD_Clear();
 }
 
@@ -558,6 +670,8 @@ build_start(
     for (int i = 0; i < 4; i++) s->diff[i] = plr.diff[i];
     s->trainflag = plr.trainflag;
     s->fintrain = plr.fintrain;
+    s->play_diff = curplr_diff;
+    s->enemy_mask = cur_diff;
     for (cur = first_objs.next; cur != &last_objs && s->nobjs < NETP_MAX_OBJS; cur = cur->next)
     {
         s->objs[s->nobjs].type = (uint8_t)cur->type;
@@ -567,6 +681,18 @@ build_start(
     }
 }
 
+/* What a guest does with a mission start: 0 = nothing (a late copy of an earlier
+ * one), 1 = confirm again (it has played this one), 2 = play it. */
+static int
+start_is_new(
+    uint32_t mission
+)
+{
+    if (start_session != session || mission_id == 0)
+        return 2;
+    return mission == mission_id ? 1 : (int32_t)(mission - mission_id) > 0 ? 2 : 0;
+}
+
 static int
 apply_start(
     const NETP_START *s
@@ -574,15 +700,23 @@ apply_start(
 {
     OBJ inobj;
 
-    if (s->cur_game < 0 || s->cur_game > 3)
+    if (s->cur_game < 0 || s->cur_game > 2 || !gameflag[s->cur_game] || s->nobjs > MAX_OBJS)
         return 0;
     for (int i = 0; i < 3; i++)
         if (s->game_wave[i] < 0 || s->game_wave[i] > 8)
             return 0;
     for (int i = 0; i < s->nobjs; i++)
-        if (s->objs[i].type >= S_LAST_OBJECT)
+        if (s->objs[i].type >= S_LAST_OBJECT || s->objs[i].num < 0
+            || s->objs[i].num > OBJS_GetLib(s->objs[i].type)->max_cnt)
+            return 0;
+    for (int i = 0; i < 4; i++)
+        if (s->diff[i] < DIFF_0 || s->diff[i] > DIFF_3)
             return 0;
     if (s->sweapon < -1 || s->sweapon >= S_LAST_OBJECT)
+        return 0;
+    if (s->play_diff < DIFF_0 || s->play_diff > DIFF_3)
+        return 0;
+    if (s->enemy_mask & ~(EB_SECRET_1 | EB_SECRET_2 | EB_SECRET_3 | EB_EASY_LEVEL | EB_MED_LEVEL | EB_HARD_LEVEL))
         return 0;
 
     OBJS_Clear();
@@ -609,7 +743,8 @@ apply_start(
     cur_game = s->cur_game;
     for (int i = 0; i < 3; i++) game_wave[i] = s->game_wave[i];
     settle_special();
-    RAP_SetPlayerDiff();
+    curplr_diff = s->play_diff;
+    cur_diff = s->enemy_mask;
     netg_delay = s->delay;
     mission_id = s->mission;
     start_session = session;
@@ -619,17 +754,30 @@ apply_start(
 /* ======================================================================== */
 /* Host                                                                      */
 
+/* Version sent when joining: the release number and the rules revision, such
+ * as "0.8.3-coop.3 r2". */
+static void
+net_version(
+    char out[NETP_VERSION_LEN]
+)
+{
+    char release[NETP_VERSION_LEN - 5] = "";     // room for " r" and the revision
+    sscanf(startver, "Raptor ver %18s", release);
+    snprintf(out, NETP_VERSION_LEN, "%s r%d", release, NETG_RULES);
+}
+
 static int
 version_ok(
     const NETP_HELLO *h
 )
 {
     char mine[NETP_VERSION_LEN];
-    snprintf(mine, sizeof(mine), "%.*s", NETP_VERSION_LEN - 1, startver);
+    net_version(mine);
     return !strncmp(h->version, mine, NETP_VERSION_LEN - 1);
 }
 
-static void
+/* 1 = the sender is our player 2 (now or already). */
+static int
 handle_hello(
     const NETP_MSG *m,
     const NET_ADDR *from
@@ -643,15 +791,17 @@ handle_hello(
         r.type = NM_REFUSE;
         r.u.refuse.reason = NR_FULL;
         send_msg(from, &r);
-        return;
+        return 0;
     }
     if (!version_ok(&m->u.hello) || m->u.hello.data_crc != data_crc)
     {
         r.type = NM_REFUSE;
         r.u.refuse.reason = version_ok(&m->u.hello) ? NR_DATA : NR_VERSION;
-        snprintf(r.u.refuse.text, sizeof(r.u.refuse.text), "HOST RUNS %.*s", NETP_TEXT_LEN - 11, startver);
+        char mine[NETP_VERSION_LEN];
+        net_version(mine);
+        snprintf(r.u.refuse.text, sizeof(r.u.refuse.text), "HOST RUNS %s", mine);
         send_msg(from, &r);
-        return;
+        return 0;
     }
     if (!have_peer)
     {
@@ -667,6 +817,7 @@ handle_hello(
     r.u.welcome.player = 1;
     snprintf(r.u.welcome.name, sizeof(r.u.welcome.name), "%s", netg_name);
     send_msg(&peer, &r);
+    return 1;
 }
 
 static void
@@ -687,6 +838,7 @@ NETG_HostPrepareMission(
     NETP_MSG m, start;
     NET_ADDR from;
     uint32_t last_start = 0, start_since = 0;
+    int cant_play = 0;
 
     active = 0;
     end_reason = 0;
@@ -697,6 +849,12 @@ NETG_HostPrepareMission(
         message_and_wait("LAN CO-OP: CAN'T OPEN THE NETWORK PORT", "PLAYING THIS MISSION ALONE");
         return 0;
     }
+
+    // Requests that piled up while the host was in the hangar may be from guests
+    // long gone. Whoever still wants to join asks again within a moment.
+    while (recv_msg(&m, &from))
+        if (m.type == NM_BYE)
+            drop_peer();
 
     NET_ADDR me = { NET_LocalIPv4(), (uint16_t)netg_port };
     if (me.ip)
@@ -720,8 +878,13 @@ NETG_HostPrepareMission(
         {
             if (m.type == NM_HELLO)
             {
-                handle_hello(&m, &from);
-                start_since = 0;
+                // Only a new player 2 gets the full time to answer the mission start.
+                int known = have_peer;
+                if (handle_hello(&m, &from) && !known)
+                {
+                    start_since = 0;
+                    cant_play = 0;
+                }
             }
             else if (m.type == NM_START_ACK && m.u.start_ack.mission == mission_id)
             {
@@ -729,7 +892,10 @@ NETG_HostPrepareMission(
                 return 1;
             }
             else if (m.type == NM_BYE)
+            {
+                cant_play = m.u.bye.reason == NR_DATA;
                 drop_peer();
+            }
         }
 
         if (have_peer)
@@ -743,12 +909,12 @@ NETG_HostPrepareMission(
                 send_msg(&peer, &start);
                 last_start = now_ms();
             }
-            if (now_ms() - start_since > 5000)
+            if (now_ms() - start_since > start_timeout())
                 drop_peer();       // stopped answering; wait for a new HELLO
         }
 
         char who[64];
-        snprintf(who, sizeof(who), "PLAYER 2: %s", have_peer ? peer_name : "NOT CONNECTED");
+        snprintf(who, sizeof(who), "PLAYER 2: %s", have_peer ? peer_name : cant_play ? "CAN'T PLAY THIS MISSION" : "NOT CONNECTED");
         show_screen("WAITING FOR PLAYER 2", addr_line, who, KEY_ESC " = PLAY THIS MISSION ALONE");
         if (esc_pressed())
         {
@@ -777,26 +943,101 @@ play_wave_song(
     }
 }
 
+/* A host's answer while the guest waits between missions. */
+static void
+guest_lobby_msg(
+    const NETP_MSG *m,
+    const NET_ADDR *from,
+    char *result,
+    int result_cap
+)
+{
+    // Once connected only our host counts; before that, the one we asked for.
+    if (guest_connected ? !NET_SameAddr(from, &peer) : !guest_searching && !NET_SameAddr(from, &guest_target))
+        return;
+
+    if (m->type == NM_WELCOME)
+    {
+        // A renewed welcome (the host dropped us and took us back) updates the session.
+        peer = *from;
+        have_peer = 1;
+        session = m->session;
+        copy_name(peer_name, m->u.welcome.name);
+        guest_connected = 1;
+        guest_refused = 0;
+    }
+    else if (m->type == NM_REFUSE)
+    {
+        // Keep asking: the host may get a free place, and another one on the LAN may accept us.
+        int j = 0;
+        if (guest_connected)
+        {
+            guest_connected = 0;
+            drop_peer();
+        }
+        snprintf(guest_refusal[0], sizeof(guest_refusal[0]), "HOST REFUSED: %s", NETP_ReasonText(m->u.refuse.reason));
+        for (int i = 0; i < NETP_TEXT_LEN && m->u.refuse.text[i]; i++)
+            if (m->u.refuse.text[i] >= ' ' && m->u.refuse.text[i] < 127)
+                guest_refusal[1][j++] = m->u.refuse.text[i];
+        guest_refusal[1][j] = 0;
+        guest_refused = 1;
+        guest_refused_ms = now_ms();
+    }
+    else if (m->type == NM_BYE && guest_connected)
+    {
+        guest_connected = 0;
+        drop_peer();
+        snprintf(result, result_cap, "HOST LEFT THE GAME");
+    }
+}
+
+/* Back from a mission, which takes a few seconds. A mission start that waited in
+ * the socket all that time may be one the host has given up on; flying off on it
+ * would leave both PCs waiting for each other. A host that still wants us repeats it. */
+static void
+guest_drop_old_msgs(
+    char *result,
+    int result_cap
+)
+{
+    NETP_MSG m;
+    NET_ADDR from;
+    while (recv_msg(&m, &from))
+        if (m.type == NM_BYE)
+            guest_lobby_msg(&m, &from, result, result_cap);
+}
+
+static int
+guest_refusal_shown(
+    void
+)
+{
+    return !guest_connected && guest_refused && now_ms() - guest_refused_ms < REFUSAL_SHOWN_MS;
+}
+
 void
 NETG_GuestMain(
     void
 )
 {
     NETP_MSG m, hello;
-    NET_ADDR from, target;
+    NET_ADDR from;
     char line2[96], result[96] = "";
     uint32_t last_hello = 0;
-    int connected = 0;
-    int searching = netg_address[0] == 0;
+    int can_send = 1;
+
+    guest_connected = 0;
+    guest_refused = 0;
+    guest_searching = netg_address[0] == 0;
 
     if (!open_socket())
     {
         message_and_wait("LAN CO-OP: CAN'T OPEN A NETWORK SOCKET", NULL);
         EXIT_Clean();
     }
-    if (searching)
-        target = NET_BroadcastAddr((uint16_t)netg_port);
-    else if (!NET_ParseAddr(netg_address, (uint16_t)netg_port, &target))
+    if (guest_searching)
+        guest_target = NET_BroadcastAddr((uint16_t)netg_port);
+    else if (!NET_ParseAddr(netg_address, (uint16_t)netg_port, &guest_target))
     {
         message_and_wait("LAN CO-OP: UNKNOWN HOST ADDRESS", netg_address);
         EXIT_Clean();
@@ -805,7 +1046,7 @@ NETG_GuestMain(
     memset(&hello, 0, sizeof(hello));
     hello.type = NM_HELLO;
     snprintf(hello.u.hello.name, sizeof(hello.u.hello.name), "%s", netg_name);
-    snprintf(hello.u.hello.version, sizeof(hello.u.hello.version), "%.*s", NETP_VERSION_LEN - 1, startver);
+    net_version(hello.u.hello.version);
     hello.u.hello.data_crc = data_crc;
 
     GFX_SetPalette(palette, 0);
@@ -815,43 +1056,33 @@ NETG_GuestMain(
     {
         while (recv_msg(&m, &from))
         {
-            // A renewed welcome from our host (it dropped us and took us back) updates the session.
-            if (m.type == NM_WELCOME && (connected ? NET_SameAddr(&from, &peer) : (searching || NET_SameAddr(&from, &target))))
-            {
-                peer = from;
-                have_peer = 1;
-                session = m.session;
-                copy_name(peer_name, m.u.welcome.name);
-                connected = 1;
-            }
-            else if (m.type == NM_REFUSE && !connected)
-            {
-                char reason[80];
-                snprintf(reason, sizeof(reason), "HOST REFUSED: %s", NETP_ReasonText(m.u.refuse.reason));
-                message_and_wait(reason, m.u.refuse.text);
-                EXIT_Clean();
-            }
-            else if (m.type == NM_BYE && connected)
-            {
-                connected = 0;
-                drop_peer();
-                snprintf(result, sizeof(result), "HOST LEFT THE GAME");
-            }
-            else if (m.type == NM_START && connected)
+            guest_lobby_msg(&m, &from, result, sizeof(result));
+            if (m.type == NM_START && guest_connected)
             {
                 NETP_MSG ack;
                 memset(&ack, 0, sizeof(ack));
                 ack.type = NM_START_ACK;
                 ack.session = session;
                 // A resend of the mission we already ran (same host session): confirm again.
-                if (m.u.start.mission == mission_id && mission_id != 0 && start_session == session)
+                int play = start_is_new(m.u.start.mission);
+                if (!play)
+                    continue;
+                if (play == 1)
                 {
                     ack.u.start_ack.mission = mission_id;   // a resend: confirm again
                     send_msg(&peer, &ack);
                     continue;
                 }
                 if (!apply_start(&m.u.start))
+                {
+                    // Give the place back, or the host would offer the same mission forever.
+                    for (int i = 0; i < 5; i++)
+                        send_simple(NM_BYE, NR_DATA);
+                    guest_connected = 0;
+                    drop_peer();
+                    message_and_wait("THE HOST'S MISSION CAN'T BE PLAYED HERE", NULL);
                     continue;
+                }
                 ack.u.start_ack.mission = mission_id;
                 for (int i = 0; i < 3; i++)
                     send_msg(&peer, &ack);
@@ -872,7 +1103,7 @@ NETG_GuestMain(
                     snprintf(result, sizeof(result), "MISSION ENDED: %s", NETP_ReasonText(end_reason));
                     if (end_reason == NR_TIMEOUT || end_reason == NR_QUIT || end_reason == NR_DESYNC)
                     {
-                        connected = 0;
+                        guest_connected = 0;
                         drop_peer();
                     }
                 }
@@ -881,28 +1112,34 @@ NETG_GuestMain(
                 else
                     snprintf(result, sizeof(result), "MISSION OVER");
                 wait_key_release();
+                guest_drop_old_msgs(result, sizeof(result));
             }
         }
 
         // Keep saying hello while waiting, so a host that gave up on us takes us back.
-        if (now_ms() - last_hello > (connected ? 2000u : 500u))
+        if (now_ms() - last_hello > (guest_connected ? 2000u : 500u))
         {
-            send_msg(connected ? &peer : &target, &hello);
+            can_send = send_msg(guest_connected ? &peer : &guest_target, &hello);
             last_hello = now_ms();
         }
 
-        if (connected)
+        if (guest_connected)
         {
             snprintf(line2, sizeof(line2), "CONNECTED TO %s", peer_name);
             show_screen(line2, "WAITING FOR THE HOST TO START A MISSION", result[0] ? result : NULL, KEY_ESC " = QUIT");
         }
         else
         {
-            if (searching)
+            if (guest_searching)
                 snprintf(line2, sizeof(line2), "SEARCHING THE LAN ON PORT %d", netg_port);
             else
                 snprintf(line2, sizeof(line2), "CONNECTING TO %s", netg_address);
-            show_screen(line2, "THE HOST JOINS YOU AT ITS NEXT MISSION START", result[0] ? result : NULL, KEY_ESC " = QUIT");
+            if (!can_send)
+                show_screen(line2, "THIS DEVICE CAN'T SEND TO THE NETWORK", "CHECK ITS CONNECTION AND FIREWALL", KEY_ESC " = QUIT");
+            else if (guest_refusal_shown())
+                show_screen(line2, guest_refusal[0], guest_refusal[1], KEY_ESC " = QUIT");
+            else
+                show_screen(line2, "THE HOST JOINS YOU AT ITS NEXT MISSION START", result[0] ? result : NULL, KEY_ESC " = QUIT");
         }
         if (esc_pressed())
         {
@@ -955,7 +1192,39 @@ NETG_MissionBegin(
     last_send_ms = 0;
     last_pause_frame = 0;
     last_pause_final = -1;
+    last_peer = peer;
+    last_session = session;
+    last_tag = mission_tag();
+    keys_fresh = 1;
     marker_color = palette ? GFX_Remap(palette, 63, 63, 63) : 255;
+}
+
+/* Pause and abort requests go out with this PC's input, so that both PCs act on
+ * them on the same frame. */
+void
+NETG_PollKeys(
+    void
+)
+{
+    if (keys_fresh)
+    {
+        // The mission start and the pause clear the keyboard state, so a key that
+        // is still held would look like a new press.
+#ifdef RAPTOR_TESTING
+        if (netg_test_read_keys)
+            netg_test_read_keys();
+        else
+#endif
+            KBD_PollFromSDL();
+        ignore_held_keys();
+        keys_fresh = 0;
+        return;
+    }
+    esc_held = esc_down();                   // not a reason to leave if the game stalls now
+    if (newly_down(&abort_held, abort_down()))
+        NETG_QueueEvent(NE_PAUSE, 1);        // "abort mission?"; outranks a pause
+    if (newly_down(&pause_held, pause_down()))
+        NETG_QueueEvent(NE_PAUSE, 0);
 }
 
 void
@@ -1056,7 +1325,8 @@ static void
 send_pause(
     uint32_t frame,
     int state,
-    int prompt
+    int prompt,
+    int left
 )
 {
     NETP_MSG m;
@@ -1066,7 +1336,19 @@ send_pause(
     m.u.pause.frame = frame;
     m.u.pause.state = (uint8_t)state;
     m.u.pause.prompt = (uint8_t)prompt;
+    m.u.pause.left = (uint8_t)left;
     send_msg(&peer, &m);
+}
+
+/* The peer still waits in a pause we have already left: repeat our decision.
+ * Repeats are never answered, or both PCs would go on answering each other. */
+static void
+answer_old_pause(
+    const NETP_PAUSE *p
+)
+{
+    if (!p->left && p->frame == last_pause_frame && last_pause_final >= 0)
+        send_pause(last_pause_frame, last_pause_final, p->prompt, 1);
 }
 
 static int
@@ -1083,6 +1365,15 @@ fail(
     if (netg_mode == NETG_HOST)
         drop_peer();       // player 2 rejoins at the next mission start
     return 1;
+}
+
+/* The peer's mission is over, but ours goes on: the games differ. */
+static int
+peer_ended_before_us(
+    void
+)
+{
+    return ls.peer_final && !ls.final && ls.frame > ls.peer_final;
 }
 
 /* Drain the socket during play. Returns a NETP_REASON to end the mission. */
@@ -1104,9 +1395,7 @@ pump(
         case NM_BYE:
             return m.u.bye.reason == NR_DESYNC ? NR_DESYNC : NR_QUIT;
         case NM_PAUSE:
-            // The peer still waits on the pause we've already left: repeat our decision.
-            if (m.u.pause.frame == last_pause_frame && last_pause_final >= 0 && m.u.pause.state != last_pause_final)
-                send_pause(last_pause_frame, last_pause_final, m.u.pause.prompt);
+            answer_old_pause(&m.u.pause);
             break;
         case NM_HELLO:
             // A new guest while one is playing: refuse; the same guest reconnecting: welcome.
@@ -1129,7 +1418,7 @@ pump(
             break;
         }
     }
-    if (ls.desync)
+    if (ls.desync || peer_ended_before_us())
         return NR_DESYNC;
     uint32_t limit = ls.rtt_ms || ls.peer_send_ms ? play_timeout() : connect_timeout();
     if (now_ms() - ls.last_recv_ms > limit)
@@ -1145,7 +1434,7 @@ pause_loop(
     int prompt
 )
 {
-    uint32_t frame = ls.frame, last_tx = 0, decided_at = 0;
+    uint32_t frame = ls.frame, last_tx = 0, decided_at = 0, aborted_at = 0;
     int state = NP_PAUSED, peer_state = NP_PAUSED, armed = 0;
     char text[80];
     NETP_MSG m;
@@ -1182,6 +1471,13 @@ pause_loop(
                 else if (peer_state == NP_RESUME && state == NP_PAUSED)
                     state = NP_RESUME;
             }
+            else if (m.type == NM_PAUSE)
+                answer_old_pause(&m.u.pause);       // we already paused again
+        }
+        if (ls.desync || peer_ended_before_us())
+        {
+            fail(NR_DESYNC);
+            return 1;
         }
         if (now_ms() - ls.last_recv_ms > play_timeout())
         {
@@ -1195,7 +1491,12 @@ pause_loop(
             key = netg_test_pause_input();
         else
 #endif
-            key = esc_pressed() ? 2 : IMS_IsAck() ? 1 : 0;
+        {
+            I_GetEvent();
+            key = esc_down() ? 2 : IMS_IsAck() ? 1 : 0;
+            if (!armed && any_key_down())
+                key = 1;           // a held key reports only now and then
+        }
         if (!armed)
             armed = key == 0;      // the key that paused must be released first
         else if (state == NP_PAUSED && key)
@@ -1203,7 +1504,7 @@ pause_loop(
 
         if (now_ms() - last_tx > 50)
         {
-            send_pause(frame, state, prompt);
+            send_pause(frame, state, prompt, 0);
             send_input();                           // keeps the peer's records flowing
             last_tx = now_ms();
         }
@@ -1212,10 +1513,17 @@ pause_loop(
         {
             if (!decided_at)
                 decided_at = now_ms();
-            send_pause(frame, state, prompt);
+            send_pause(frame, state, prompt, 0);
             if (now_ms() - decided_at > 150)
                 break;
         }
+
+        // Nothing can undo an abort, so don't wait long for a peer whose answer got
+        // lost and who may have left already.
+        if (state != NP_ABORT)
+            aborted_at = now_ms();
+        else if (now_ms() - aborted_at > ABORT_WAIT_MS)
+            break;
 
         show_banner(text);
         SDL_Delay(2);
@@ -1227,6 +1535,7 @@ pause_loop(
     {
         wait_key_release();
         IMS_StartAck();
+        keys_fresh = 1;
     }
     if (state == NP_ABORT)
     {
@@ -1263,6 +1572,7 @@ NETG_FrameInput(
         if (now_ms() - start > STALL_BANNER_MS)
         {
             show_banner("WAITING FOR THE OTHER PLAYER - " KEY_ESC " = LEAVE");
+            I_GetEvent();
             if (esc_pressed())
                 return fail(NR_QUIT);
         }
@@ -1305,14 +1615,79 @@ NETG_FrameEnd(
     return 0;
 }
 
-void
-NETG_MissionEnd(
+/* Wait until the other PC has finished the mission too and both final states
+ * are compared. Returns a NETP_REASON, or 0 when both agree. */
+static int
+final_check(
     void
 )
 {
+    uint32_t start = now_ms(), seen_at = 0;
+    int reason, seen = 0;
+
+    LS_Finish(&ls);
+    send_input();
+    for (;;)
+    {
+        if ((reason = pump()) != 0)
+            return reason;
+        if (now_ms() - start > play_timeout() && !ls.peer_final)
+            return NR_TIMEOUT;               // still there, but never gets to the end
+        if (ls.peer_final)
+        {
+            if (!seen)
+            {
+                seen = 1;
+                seen_at = now_ms();
+                send_input();                // tell the peer that we saw it end
+            }
+            if (ls.peer_saw_final || now_ms() - seen_at > END_LINGER_MS)
+                break;
+        }
+        if (now_ms() - last_send_ms >= RESEND_MS)
+            send_input();
+        if (now_ms() - start > STALL_BANNER_MS)
+        {
+            show_banner("WAITING FOR THE OTHER PLAYER - " KEY_ESC " = LEAVE");
+            I_GetEvent();
+            if (esc_pressed())
+            {
+                for (int i = 0; i < 5; i++)
+                    send_simple(NM_BYE, NR_QUIT);
+                return NR_QUIT;
+            }
+        }
+        else
+            I_GetEvent();
+        SDL_Delay(1);
+    }
+    for (int i = 0; i < 3; i++)              // so the peer needn't linger for us
+        send_input();
+    return 0;
+}
+
+int
+NETG_MissionEnd(
+    int completed
+)
+{
+    int reason = 0;
+
     if (!active)
-        return;
-    // Let the peer finish its last frames: keep answering for a moment.
+        return 0;
+    if (completed && !end_reason)
+    {
+        reason = final_check();
+        if (reason == NR_DESYNC)
+            fail(reason);
+        else if (reason && netg_mode == NETG_HOST)
+            drop_peer();                     // gone after the last frame: the mission still counts
+        else if (reason)
+            end_reason = reason;
+        active = 0;
+        return reason == NR_DESYNC;
+    }
+    // Aborted: let the peer leave too, keep answering for a moment.
     uint32_t t = now_ms();
     while (now_ms() - t < 300 && !end_reason)
     {
@@ -1322,9 +1697,53 @@ NETG_MissionEnd(
         SDL_Delay(2);
     }
     active = 0;
+    return 0;
 }
 
 #ifdef RAPTOR_TESTING
+void NETG_TestVersion(char *out) { net_version(out); }
+
+int NETG_TestGuestReturns(void)
+{
+    char result[96];
+    guest_connected = 1;
+    guest_drop_old_msgs(result, sizeof(result));
+    return guest_connected;
+}
+int NETG_TestStartIsNew(uint32_t last, uint32_t mission, int same_session)
+{
+    mission_id = last; session = 1; start_session = same_session ? 1 : 2;
+    return start_is_new(mission);
+}
+void NETG_TestLobbyPoll(void)            // as the waiting screens do
+{
+    NETP_MSG m;
+    NET_ADDR from;
+    while (recv_msg(&m, &from))
+    {
+    }
+}
+void NETG_TestTakeEvent(int *event, int *arg)
+{
+    *event = queued_event; *arg = queued_arg;
+    queued_event = NE_NONE; queued_arg = 0;
+}
+
+/* A guest asking one host (target) or any (NULL), and the answers it gets. */
+void NETG_TestGuest(const NET_ADDR *target)
+{
+    guest_connected = 0; guest_refused = 0; have_peer = 0;
+    guest_searching = target == NULL;
+    if (target) guest_target = *target;
+}
+int NETG_TestGuestMsg(const NETP_MSG *m, const NET_ADDR *from, int *refusal_shown)
+{
+    char result[96];
+    guest_lobby_msg(m, from, result, sizeof(result));
+    *refusal_shown = guest_refusal_shown();
+    return guest_connected;
+}
+
 void
 NETG_TestAttach(
     NET_SOCKET s,
@@ -1348,7 +1767,7 @@ void NETG_TestBuildStart(NETP_MSG *m) { build_start(m); }
 void NETG_TestApplyRec(int p, const NETP_REC *r) { apply_rec(p, r); }
 int NETG_TestApplyStart(const NETP_START *s) { return apply_start(s); }
 const LOCKSTEP *NETG_TestLockstep(void) { return &ls; }
-void NETG_TestDetach(void) { sock = NET_INVALID_SOCKET; have_peer = 0; active = 0; }
+void NETG_TestDetach(void) { sock = NET_INVALID_SOCKET; have_peer = 0; active = 0; last_tag = 0; }
 uint32_t NETG_TestDataCrc(void) { return game_data_crc() | 1; }
 void NETG_TestSettings(int *mode, char *address, int *port, int *delay, char *name)
 {

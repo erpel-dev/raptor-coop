@@ -403,9 +403,9 @@ TILE_Think(
                 flare_delay = 0;
             }
             
-            ts = &tspots[td->mapspot - tilepos];
-            titems[ts->mapspot] = td->item;
-            eitems[ts->mapspot] = td->item;
+            // By map position: the tile may just have scrolled off the screen.
+            titems[td->mapspot] = td->item;
+            eitems[td->mapspot] = td->item;
             td = TRemove(td);
         }
         else

@@ -630,9 +630,9 @@ IPT_GetP2KeyBoard(
         g_addy /= 2;
 
     // Ignore a Left Ctrl that may only be Windows' AltGr shadow of P1's Right Alt.
-    if (KBD_Key(SC_CTRL) && !(KBD_Key(SC_RIGHT_ALT) && IPT_AltGrAddsLeftCtrl()))
+    if (KBD_Key(SC_LEFT_CTRL) && !(KBD_Key(SC_RIGHT_ALT) && IPT_AltGrAddsLeftCtrl()))
         buttons[0] = 1;
-    if (KBD_Key(SC_ALT))
+    if (KBD_Key(SC_LEFT_ALT))
         buttons[1] = 1;
     if (KBD_Key(SC_M))
         buttons[2] = 1;
@@ -751,7 +751,7 @@ IPT_MovePlayerPlr(
         return;
 
     pl = &players[pidx];
-    if (!pl->alive || pl->energy <= 0)
+    if (!RAP_PlayerFlies(pidx))
         return;
 
     RAP_SyncPlayerGlobalsFrom(pidx);

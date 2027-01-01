@@ -101,13 +101,22 @@ NET_Open(
 
 #ifdef _WIN32
     u_long nb = 1;
-    ioctlsocket(SOCK(s), FIONBIO, &nb);
+    if (ioctlsocket(SOCK(s), FIONBIO, &nb) != 0)     // a blocking socket would freeze the game
+    {
+        closesocket(SOCK(s));
+        return NET_INVALID_SOCKET;
+    }
     // Don't report ICMP "port unreachable" as a socket error on later reads.
     DWORD no_reset = 0, bytes = 0;
     WSAIoctl(SOCK(s), _WSAIOW(IOC_VENDOR, 12), &no_reset, sizeof(no_reset),
              NULL, 0, &bytes, NULL, NULL);
 #else
-    fcntl(SOCK(s), F_SETFL, fcntl(SOCK(s), F_GETFL, 0) | O_NONBLOCK);
+    int flags = fcntl(SOCK(s), F_GETFL, 0);
+    if (flags == -1 || fcntl(SOCK(s), F_SETFL, flags | O_NONBLOCK) == -1)
+    {
+        closesocket(SOCK(s));                        // a blocking socket would freeze the game
+        return NET_INVALID_SOCKET;
+    }
 #endif
     return s;
 }

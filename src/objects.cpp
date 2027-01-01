@@ -860,12 +860,6 @@ OBJS_Sell(
     
     plr.score += OBJS_GetResale(type);
     
-    if (type == S_DETECT)
-    {
-        p_objs[type] = NULL;
-        return 0;
-    }
-    
     if (lib->onlyflag)
     {
         cur->num -= lib->start_cnt;
@@ -1299,7 +1293,7 @@ OBJS_AddEnergyPlr(
     if (!cur->num)
         return pl->energy;
 
-    cur->num += amt;
+    cur->num += (amt >> 2);
 
     if (cur->lib && cur->num > cur->lib->max_cnt)
         cur->num = cur->lib->max_cnt;
@@ -1393,19 +1387,12 @@ OBJS_Think(
             {
                 if (startendwave == -1)
                 {
-                    int full_player = -1;
+                    // Only the normal shield recharges; the super-shield never does.
                     for (int i = 0; i < num_players; i++)
                     {
-                        if (!players[i].alive || players[i].energy <= 0)
-                            continue;
-                        if (players[i].energy < MAX_SHIELD)
+                        if (RAP_PlayerIsLiving(i) && players[i].energy < MAX_SHIELD)
                             OBJS_AddEnergyPlr(i, 1);
-                        else
-                            full_player = i;
                     }
-                    // The shared super-shield still recharges once per tick.
-                    if (full_player != -1)
-                        OBJS_AddEnergyPlr(full_player, 1);
                 }
                 think_cnt = 0;
             }

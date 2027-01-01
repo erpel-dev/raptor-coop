@@ -27,9 +27,13 @@
 #define SC_BACKSPACE 0x000e
 #define SC_ENTER 0x001c
 #define SC_RIGHT_SHIFT 0x0036
-/* Distinct indices inside keyboard[256]. SDL maps RCtrl/RAlt here (not 0xe0xx). */
+/* SC_CTRL and SC_ALT mean either side. These extra keyboard[] entries tell the
+ * sides apart for local co-op, where P1 and P2 share one keyboard; they never
+ * appear in KBD_LASTSCAN. */
 #define SC_RIGHT_ALT 0x00b8
+#define SC_LEFT_ALT 0x00b9
 #define SC_RIGHT_CTRL 0x009d
+#define SC_LEFT_CTRL 0x009e
 #define SC_EXT_INSERT 0xe052
 #define SC_EXT_DELETE 0xe053
 #define SC_EXT_HOME 0xe047

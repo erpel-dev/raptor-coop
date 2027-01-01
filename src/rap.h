@@ -167,6 +167,7 @@ extern PLAYEROBJ plr;
 
 int wrand(void);
 void RAP_ResetMissionState(void);
+void RAP_PlayerDeaths(void);
 void RAP_PaletteStuff(void);
 extern char gpal[768];
 void wsrand(int seed);
