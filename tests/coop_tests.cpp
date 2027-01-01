@@ -41,6 +41,9 @@ extern char *glb_test_blob;
 SHOTS *SHOTS_Remove(SHOTS *sh);
 extern int fx_device, fx_channels, wRandSeed, lastascii;
 extern TILESPOT *lastspot, tspots[];
+extern int titems[], eitems[];
+extern short hits[], tdead[];
+void TClear(void);
 void I_HandleKeyboardEvent(SDL_Event *sdlevent);
 int RAP_TestInstallShareware(const char *zip_path, const char *dest_dir);
 
@@ -1213,6 +1216,30 @@ static void ShipDeaths()
     std::puts("PASS a single ship burns before it blows up; in co-op a wreck makes way at once");
 }
 
+// A burning tile that scrolls off the screen just before it turns into its
+// wreck: the change must still reach that tile, and no other.
+static void TileOffScreen()
+{
+    const int spot = 900, row = MAP_ONSCREEN * MAP_COLS;
+    Reset(1); ANIMS_Clear(); TClear();
+    std::memset(hits, 0, MAP_SIZE * sizeof(hits[0]));
+    std::memset(tdead, 0, MAP_SIZE * sizeof(tdead[0]));
+    for (int i = 0; i < MAP_SIZE; i++) titems[i] = eitems[i] = i;
+    eitems[spot] = 7777;
+    tilepos = spot; tileyoff = -10;
+    tspots[0].mapspot = spot;
+    TILE_Explode(&tspots[0], 1);
+    tilepos = spot - row;                                        // one row below the last visible one
+    for (int t = 0; t < 4; t++) TILE_Think();
+    for (int i = 0; i < MAP_SIZE; i++)
+        CHECK(titems[i] == (i == spot ? 7777 : i));
+    std::memset(titems, 0, MAP_SIZE * sizeof(titems[0]));
+    std::memset(eitems, 0, MAP_SIZE * sizeof(eitems[0]));
+    std::memset(hits, 0, MAP_SIZE * sizeof(hits[0]));
+    TClear(); ANIMS_Clear(); tilepos = tileyoff = 0;
+    std::puts("PASS a tile that burns down just off the screen changes that tile only");
+}
+
 static void MissionShips()
 {
     Reset(1);
@@ -1299,15 +1326,15 @@ int main()
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
     CoopShieldHud(); AltGrShadow(); CoopSoak(); SimulationDigest();
     SoundRandomness(); ShotPool(); DetectorSale(); ModifierKeys(); AndroidBack();
-    ShipDeaths(); MissionShips(); ShieldCheat();
+    ShipDeaths(); TileOffScreen(); MissionShips(); ShieldCheat();
 #ifndef _WIN32
     SharewareInstall();
 #endif
     RunLanTests();
 #ifdef _WIN32
-    std::puts("All 36 co-op and LAN regression groups passed");
+    std::puts("All 37 co-op and LAN regression groups passed");
 #else
-    std::puts("All 41 co-op and LAN regression groups passed");
+    std::puts("All 42 co-op and LAN regression groups passed");
 #endif
     return 0;
 }
