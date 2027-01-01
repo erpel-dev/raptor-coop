@@ -913,6 +913,22 @@ guest_lobby_msg(
     }
 }
 
+/* Back from a mission, which takes a few seconds. A mission start that waited in
+ * the socket all that time may be one the host has given up on; flying off on it
+ * would leave both PCs waiting for each other. A host that still wants us repeats it. */
+static void
+guest_drop_old_msgs(
+    char *result,
+    int result_cap
+)
+{
+    NETP_MSG m;
+    NET_ADDR from;
+    while (recv_msg(&m, &from))
+        if (m.type == NM_BYE)
+            guest_lobby_msg(&m, &from, result, result_cap);
+}
+
 static int
 guest_refusal_shown(
     void
@@ -1009,6 +1025,7 @@ NETG_GuestMain(
                 else
                     snprintf(result, sizeof(result), "MISSION OVER");
                 wait_key_release();
+                guest_drop_old_msgs(result, sizeof(result));
             }
         }
 
@@ -1562,6 +1579,13 @@ NETG_MissionEnd(
 #ifdef RAPTOR_TESTING
 void NETG_TestVersion(char *out) { net_version(out); }
 
+int NETG_TestGuestReturns(void)
+{
+    char result[96];
+    guest_connected = 1;
+    guest_drop_old_msgs(result, sizeof(result));
+    return guest_connected;
+}
 void NETG_TestTakeEvent(int *event, int *arg)
 {
     *event = queued_event; *arg = queued_arg;

@@ -28,6 +28,7 @@ void NETG_TestResetSettings(void);
 void NETG_TestVersion(char *out);
 void NETG_TestGuest(const NET_ADDR *target);
 void NETG_TestTakeEvent(int *event, int *arg);
+int NETG_TestGuestReturns(void);
 int NETG_TestGuestMsg(const NETP_MSG *m, const NET_ADDR *from, int *refusal_shown);
 extern int wRandSeed;
 
@@ -1248,6 +1249,26 @@ static void LanGuestRefusal()
     CHECK(NETG_TestGuestMsg(&welcome, &b, &shown));
     CHECK(!NETG_TestGuestMsg(&bye, &b, &shown));
     NETG_TestDetach();
+
+    // Back from a mission: an old mission start is dropped, a goodbye still counts.
+    NET_SOCKET h = NET_Open(0), g = NET_Open(0);
+    NET_ADDR host = { 0x7F000001u, (uint16_t)NET_LocalPort(h) }, guest = { 0x7F000001u, (uint16_t)NET_LocalPort(g) }, from;
+    uint8_t buf[NETP_MAX_PACKET];
+    NETP_MSG start = {};
+    start.type = NM_START; start.session = bye.session = 0x77; start.u.start.delay = 1;
+    for (int left = 0; left < 2; left++)
+    {
+        NETG_TestAttach(g, &host, 0x77, 4, NETG_GUEST);
+        for (int i = 0; i < 3; i++)
+            CHECK(NET_Send(h, &guest, buf, NETP_Encode(&start, buf, sizeof(buf))) > 0);
+        if (left)
+            CHECK(NET_Send(h, &guest, buf, NETP_Encode(&bye, buf, sizeof(buf))) > 0);
+        SDL_Delay(20);
+        CHECK(NETG_TestGuestReturns() == !left);
+        CHECK(NET_Recv(g, &from, buf, sizeof(buf)) == 0);
+    }
+    NETG_TestDetach(); netg_mode = NETG_OFF;
+    NET_Close(h); NET_Close(g);
     std::puts("PASS a refused guest keeps trying, and only the hosts it asked can refuse or accept it");
 }
 
