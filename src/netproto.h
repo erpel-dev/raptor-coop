@@ -83,6 +83,10 @@ typedef struct
     int32_t diff[4];
     int32_t trainflag;
     int32_t fintrain;
+    // What the host's game really uses: picking another sector doesn't refresh
+    // these from diff[], and secret enemies are switched on only in cur_diff.
+    int32_t play_diff;          // curplr_diff
+    int32_t enemy_mask;         // cur_diff (EB_* bits)
     uint8_t nobjs;
     NETP_OBJ objs[NETP_MAX_OBJS];   // in inventory order (weapon cycling depends on it)
 } NETP_START;

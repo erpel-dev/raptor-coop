@@ -25,6 +25,7 @@ void NETG_TestApplyRec(int p, const NETP_REC *r);
 uint32_t NETG_TestDataCrc(void);
 void NETG_TestSettings(int *mode, char *address, int *port, int *delay, char *name);
 void NETG_TestResetSettings(void);
+void NETG_TestVersion(char *out);
 extern int wRandSeed;
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,7 @@ static void NetProtocol()
     NETP_START &s = m.u.start;
     s.mission = 9; s.delay = 3; s.id_pic = 4; s.score = 4000000000u; s.sweapon = -1;
     s.cur_game = 2; s.game_wave[0] = 1; s.game_wave[2] = 8; s.diff[3] = 3; s.fintrain = 1;
+    s.play_diff = 3; s.enemy_mask = 63;
     std::snprintf(s.name, sizeof(s.name), "MAVERICK"); std::snprintf(s.callsign, sizeof(s.callsign), "MAV");
     s.nobjs = NETP_MAX_OBJS;
     for (int i = 0; i < NETP_MAX_OBJS; i++) { s.objs[i].type = (uint8_t)(i % S_LAST_OBJECT); s.objs[i].num = -i * 1000; s.objs[i].inuse = (uint8_t)(i & 1); }
@@ -356,16 +358,21 @@ static void StartRoundTrip()
     std::vector<int> types, nums, inuse;
     for (OBJ *o = first_objs.next; o != &last_objs; o = o->next) { types.push_back(o->type); nums.push_back(o->num); inuse.push_back(o->inuse); }
     int sweapon = plr.sweapon;
+    // The host plays sector 2 on the level it last had set, with secret enemies on.
+    curplr_diff = DIFF_2;
+    cur_diff = EB_EASY_LEVEL | EB_MED_LEVEL | EB_SECRET_1 | EB_SECRET_2 | EB_SECRET_3;
+    const int mask = cur_diff;
 
     NETG_TestBuildStart(&m);
     CHECK(NETP_Decode(buf, NETP_Encode(&m, buf, sizeof(buf)), &wire));
 
     // The guest starts from a different state and must end up identical.
-    OBJS_Clear(); std::memset(&plr, 0, sizeof(plr)); cur_game = 0; game_wave[0] = game_wave[1] = 0; curplr_diff = DIFF_0;
+    OBJS_Clear(); std::memset(&plr, 0, sizeof(plr)); cur_game = 0; game_wave[0] = game_wave[1] = 0; curplr_diff = DIFF_0; cur_diff = 0;
     CHECK(NETG_TestApplyStart(&wire.u.start));
     CHECK(!std::strcmp(plr.name, "ICEMAN") && !std::strcmp(plr.callsign, "ICE") && plr.id_pic == 3 && plr.score == 123456);
     CHECK(plr.sweapon == sweapon && plr.diff[1] == DIFF_3 && plr.fintrain == 1);
-    CHECK(cur_game == 1 && game_wave[0] == 8 && game_wave[1] == 2 && curplr_diff == DIFF_3);
+    CHECK(cur_game == 1 && game_wave[0] == 8 && game_wave[1] == 2);
+    CHECK(curplr_diff == DIFF_2 && cur_diff == mask);        // same damage rules and same enemies
     size_t i = 0;
     for (OBJ *o = first_objs.next; o != &last_objs; o = o->next, i++)
         CHECK(i < types.size() && o->type == types[i] && o->num == nums[i] && o->inuse == inuse[i]);
@@ -383,6 +390,21 @@ static void StartRoundTrip()
     CHECK(!NETG_TestApplyStart(&bad));
     bad = wire.u.start; bad.sweapon = S_LAST_OBJECT;
     CHECK(!NETG_TestApplyStart(&bad));
+    for (int level : { -1, DIFF_3 + 1 })
+    {
+        bad = wire.u.start; bad.play_diff = level;
+        CHECK(!NETG_TestApplyStart(&bad));
+    }
+    bad = wire.u.start; bad.enemy_mask = EB_NOT_USED | EB_EASY_LEVEL;
+    CHECK(!NETG_TestApplyStart(&bad));
+
+    // After the host sells its damage detector, the guest doesn't get it back.
+    Reset(2);
+    OBJS_Add(S_DETECT); OBJS_Sell(S_DETECT);
+    uint32_t sold = RAP_StateHash();
+    NETG_TestBuildStart(&m);
+    CHECK(NETP_Decode(buf, NETP_Encode(&m, buf, sizeof(buf)), &wire) && NETG_TestApplyStart(&wire.u.start));
+    CHECK(OBJS_GetAmt(S_DETECT) == 0 && RAP_StateHash() == sold);
 
     // A fresh pilot has no special weapon (-1): it stays -1 and nothing is indexed with it.
     Reset(1); OBJS_Clear();
@@ -482,7 +504,7 @@ static void LanInputRules()
 // Two real processes play a game against each other through the LAN module.
 
 #ifndef _WIN32
-enum LanScenario { LAN_PLAY, LAN_PAUSE, LAN_ABORT, LAN_PAUSE_ABORT, LAN_DESYNC, LAN_QUIT, LAN_VANISH };
+enum LanScenario { LAN_PLAY, LAN_PAUSE, LAN_ABORT, LAN_PAUSE_ABORT, LAN_DESYNC, LAN_QUIT, LAN_VANISH, LAN_MUTED };
 
 static const int LAN_FRAMES = 640;
 
@@ -528,6 +550,14 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
     for (int t : { S_FORWARD_GUNS, S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB })
         OBJS_GetLib(t)->actf = Fire;
     OBJS_Add(S_DUMB_MISSLE); OBJS_Add(S_MINI_GUN);
+    if (scenario == LAN_MUTED)
+    {
+        // The real weapons and sounds; only the host has its sound turned up.
+        FakeAssets(true);
+        for (int t : { S_FORWARD_GUNS, S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB })
+            OBJS_GetLib(t)->actf = SHOTS_PlayerShoot;
+        fx_volume = role == NETG_HOST ? 85 : 0;
+    }
     ESHOT_LIB bolt = {};
     bolt.num_frames = 4; bolt.speed = 4; bolt.hits = 3;
     std::memcpy(gpal, palette, sizeof(gpal));
@@ -551,12 +581,13 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
     soak_seed = 777;                                          // shared world events
     unsigned local_seed = role == NETG_HOST ? 1 : 2;          // each PC's own player input
     auto LocalRand = [&](int n) { local_seed = local_seed * 22695477u + 1u; return (int)((local_seed >> 16) % (unsigned)n); };
-    const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_CTRL, SC_ALT, SC_SPACE };
+    const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_LEFT_CTRL, SC_RIGHT_ALT, SC_SPACE };
 
     for (int t = 0; t < LAN_FRAMES; t++)
     {
         // Each PC presses keys only on its own keyboard.
         for (int k : keys) keyboard[k] = LocalRand(3) == 0;
+        SyncSides();
         if (LocalRand(60) == 0)
         {
             NETG_QueueEvent(NE_SPECIAL, LocalRand(2) ? S_DUMB_MISSLE : S_MINI_GUN);
@@ -660,6 +691,8 @@ static void RunLanPeer(int role, NET_SOCKET s, NET_ADDR peer_addr, int scenario,
     netg_headless = 0; netg_test_timeout_ms = 0; netg_test_pause_input = NULL;
     netg_test_drop = netg_test_dup = netg_test_swap = 0;
     netg_delay = 1;
+    if (scenario == LAN_MUTED)
+        FakeAssets(false);
 }
 
 static void RunLanPair(int scenario, LanResult *host, LanResult *guest)
@@ -752,7 +785,11 @@ static void LanHostHandshake()
         SDL_Delay(200);                                       // let the host bind its port
         Send(g, m);
         if (!RecvWithin(g, &r, &from) || r.type != NM_REFUSE || r.u.refuse.reason != NR_VERSION) _exit(11);
+        // The first LAN release plays by other rules, even if the version number matches.
         std::snprintf(m.u.hello.version, NETP_VERSION_LEN, "%.*s", NETP_VERSION_LEN - 1, startver);
+        Send(g, m);
+        if (!RecvWithin(g, &r, &from) || r.type != NM_REFUSE || r.u.refuse.reason != NR_VERSION) _exit(19);
+        NETG_TestVersion(m.u.hello.version);
         m.u.hello.data_crc = crc ^ 0x100;
         Send(g, m);
         if (!RecvWithin(g, &r, &from) || r.type != NM_REFUSE || r.u.refuse.reason != NR_DATA) _exit(12);
@@ -828,6 +865,12 @@ static void LanTwoProcess()
     for (int f = 1; f < lan_host.frames; f++) distinct += lan_host.hashes[f] != lan_host.hashes[f - 1];
     CHECK(distinct > lan_host.frames / 2);                    // the state really evolves
 
+    // One PC muted, the other not: still the same game.
+    RunLanPair(LAN_MUTED, &lan_host, &lan_guest);
+    CHECK(!lan_host.ended && !lan_guest.ended && lan_host.frames == lan_guest.frames && lan_host.frames > 100);
+    for (int f = 0; f < lan_host.frames; f++)
+        CHECK(lan_host.hashes[f] == lan_guest.hashes[f]);
+
     // Host pauses, only the guest presses a key: both resume on the same frame.
     RunLanPair(LAN_PAUSE, &lan_host, &lan_guest);
     CHECK(!lan_host.ended && !lan_guest.ended && lan_host.pause_polls > 0 && lan_guest.pause_polls > 0);
@@ -891,6 +934,9 @@ static void LanSettings()
 
     Launch({});
     CHECK(mode == NETG_HOST && !std::strcmp(address, "10.0.0.9") && port == 7400 && delay == 3 && !std::strcmp(name, "BOB"));
+    godmode = 1;                                               // would differ between the PCs
+    Launch({ "-host" });
+    CHECK(godmode == 0);
     Launch({ "-name", "Alice" });                              // keeps the saved host mode
     CHECK(mode == NETG_HOST && port == 7400 && delay == 3 && !std::strcmp(name, "Alice"));
     Launch({ "-join", "192.168.1.2" });                        // keeps the saved port

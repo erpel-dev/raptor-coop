@@ -558,6 +558,11 @@ GLB_FetchItem(
 	return ii->vm_mem.obj;
 }
 
+#ifdef RAPTOR_TESTING
+/* Test hook: stands in for every item, so tests need no game data files. */
+char *glb_test_blob;
+#endif
+
 /***************************************************************************
  GLB_CacheItem() - Loads item into memory only if free core exists.
  ***************************************************************************/
@@ -566,6 +571,10 @@ GLB_CacheItem(
 	int handle
 )
 {
+#ifdef RAPTOR_TESTING
+	if (glb_test_blob)
+		return glb_test_blob;
+#endif
 	return GLB_FetchItem(handle, FI_CACHE);
 }
 
@@ -577,6 +586,10 @@ GLB_GetItem(
 	int handle               // INPUT : handle of item
 )
 {
+#ifdef RAPTOR_TESTING
+	if (glb_test_blob)
+		return glb_test_blob;
+#endif
 	return GLB_FetchItem(handle, FI_DISCARD);
 }
 
@@ -588,6 +601,10 @@ GLB_LockItem(
 	int handle
 )
 {
+#ifdef RAPTOR_TESTING
+	if (glb_test_blob)
+		return glb_test_blob;
+#endif
 	return GLB_FetchItem(handle, FI_LOCK);
 }
 
@@ -599,6 +616,10 @@ GLB_UnlockItem(
 	int handle
 )
 {
+#ifdef RAPTOR_TESTING
+	if (glb_test_blob)
+		return;
+#endif
 	ITEM_H itm;
 	ITEMINFO* ii;
 
@@ -695,6 +716,10 @@ GLB_GetItemID(
 	const char* in_name          // INPUT : pointer to text name
 )
 {
+#ifdef RAPTOR_TESTING
+	if (glb_test_blob)
+		return 1;      // 0 means "no such item" to some callers
+#endif
 	ITEMINFO* ii;
 	ITEM_H itm;
 	int filenum;

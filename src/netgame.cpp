@@ -16,6 +16,7 @@
 #include "glbapi.h"
 #include "fileids.h"
 #include "objects.h"
+#include "enemy.h"
 #include "loadsave.h"
 #include "windows.h"
 #include "i_video.h"
@@ -95,6 +96,10 @@ static uint32_t play_timeout(void) { return PLAY_TIMEOUT_MS; }
 static uint32_t connect_timeout(void) { return CONNECT_TIMEOUT_MS; }
 #endif
 #define STALL_BANNER_MS      400
+
+/* Raise this whenever a change makes the same inputs play out differently, or
+ * changes the mission start message: both PCs must agree on it to connect. */
+#define NETG_RULES           2
 #define RESEND_MS            30
 
 /* ======================================================================== */
@@ -203,6 +208,10 @@ NETG_LoadPrefs(
         INI_GetPreference("Setup", "LanName", buf, sizeof(buf), "PILOT");
         copy_name(netg_name, buf);
     }
+
+    // A per-PC setting that changes the game, like the cheat keys: off in LAN co-op.
+    if (netg_mode != NETG_OFF)
+        godmode = 0;
 }
 
 /* ======================================================================== */
@@ -558,6 +567,8 @@ build_start(
     for (int i = 0; i < 4; i++) s->diff[i] = plr.diff[i];
     s->trainflag = plr.trainflag;
     s->fintrain = plr.fintrain;
+    s->play_diff = curplr_diff;
+    s->enemy_mask = cur_diff;
     for (cur = first_objs.next; cur != &last_objs && s->nobjs < NETP_MAX_OBJS; cur = cur->next)
     {
         s->objs[s->nobjs].type = (uint8_t)cur->type;
@@ -584,6 +595,10 @@ apply_start(
             return 0;
     if (s->sweapon < -1 || s->sweapon >= S_LAST_OBJECT)
         return 0;
+    if (s->play_diff < DIFF_0 || s->play_diff > DIFF_3)
+        return 0;
+    if (s->enemy_mask & ~(EB_SECRET_1 | EB_SECRET_2 | EB_SECRET_3 | EB_EASY_LEVEL | EB_MED_LEVEL | EB_HARD_LEVEL))
+        return 0;
 
     OBJS_Clear();
     memset(&plr, 0, sizeof(plr));
@@ -609,7 +624,8 @@ apply_start(
     cur_game = s->cur_game;
     for (int i = 0; i < 3; i++) game_wave[i] = s->game_wave[i];
     settle_special();
-    RAP_SetPlayerDiff();
+    curplr_diff = s->play_diff;
+    cur_diff = s->enemy_mask;
     netg_delay = s->delay;
     mission_id = s->mission;
     start_session = session;
@@ -619,13 +635,25 @@ apply_start(
 /* ======================================================================== */
 /* Host                                                                      */
 
+/* Version sent when joining: the release number and the rules revision, such
+ * as "0.8.3-coop.3 r2". */
+static void
+net_version(
+    char out[NETP_VERSION_LEN]
+)
+{
+    char release[NETP_VERSION_LEN - 5] = "";     // room for " r" and the revision
+    sscanf(startver, "Raptor ver %18s", release);
+    snprintf(out, NETP_VERSION_LEN, "%s r%d", release, NETG_RULES);
+}
+
 static int
 version_ok(
     const NETP_HELLO *h
 )
 {
     char mine[NETP_VERSION_LEN];
-    snprintf(mine, sizeof(mine), "%.*s", NETP_VERSION_LEN - 1, startver);
+    net_version(mine);
     return !strncmp(h->version, mine, NETP_VERSION_LEN - 1);
 }
 
@@ -649,7 +677,9 @@ handle_hello(
     {
         r.type = NM_REFUSE;
         r.u.refuse.reason = version_ok(&m->u.hello) ? NR_DATA : NR_VERSION;
-        snprintf(r.u.refuse.text, sizeof(r.u.refuse.text), "HOST RUNS %.*s", NETP_TEXT_LEN - 11, startver);
+        char mine[NETP_VERSION_LEN];
+        net_version(mine);
+        snprintf(r.u.refuse.text, sizeof(r.u.refuse.text), "HOST RUNS %s", mine);
         send_msg(from, &r);
         return;
     }
@@ -805,7 +835,7 @@ NETG_GuestMain(
     memset(&hello, 0, sizeof(hello));
     hello.type = NM_HELLO;
     snprintf(hello.u.hello.name, sizeof(hello.u.hello.name), "%s", netg_name);
-    snprintf(hello.u.hello.version, sizeof(hello.u.hello.version), "%.*s", NETP_VERSION_LEN - 1, startver);
+    net_version(hello.u.hello.version);
     hello.u.hello.data_crc = data_crc;
 
     GFX_SetPalette(palette, 0);
@@ -1325,6 +1355,8 @@ NETG_MissionEnd(
 }
 
 #ifdef RAPTOR_TESTING
+void NETG_TestVersion(char *out) { net_version(out); }
+
 void
 NETG_TestAttach(
     NET_SOCKET s,

@@ -162,7 +162,7 @@ overrides only its own setting, so `-name Alice` keeps a saved `LanMode`.
   bar marks your own ship's side.
 - **In a mission:** P or Start pauses both PCs and either player resumes. Esc or
   Back asks both players *Abort mission?*. Number keys pick the shared special
-  weapon on both PCs. F1 help and cheat keys are off.
+  weapon on both PCs. F1 help, cheat keys and god mode are off.
 - **Android:** Back stands for Esc and a tap for "press a key" on the LAN screens.
   Searching the LAN works on Wi-Fi (Raptor holds Android's multicast lock while
   LAN co-op is on); if it finds nothing, type the host's address in Setup. Android

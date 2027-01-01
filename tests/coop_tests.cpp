@@ -23,6 +23,8 @@
 #include "statehash.h"
 #include "prefapi.h"
 #include "tile.h"
+#include "fx.h"
+#include "dspapi.h"
 
 extern int control_pause, k_Up, k_Down, k_Left, k_Right;
 extern int k_Fire, k_FireSp, k_ChangeSp, k_Mega, m_lookup[3];
@@ -30,6 +32,11 @@ extern int cur_play, max_play, think_cnt, objuse_flag, fx_volume;
 extern int ipt_start, joy_rumble_count[MAX_CONTROLLERS];
 extern RECORD playback[MAX_DEMO + 1];
 extern SDL_GameController* ControllerHandles[MAX_CONTROLLERS];
+extern char *glb_test_blob;
+SHOTS *SHOTS_Remove(SHOTS *sh);
+extern int fx_device, fx_channels, wRandSeed, lastascii;
+extern TILESPOT *lastspot, tspots[];
+void I_HandleKeyboardEvent(SDL_Event *sdlevent);
 
 // Assertions must remain enabled in Release/RelWithDebInfo builds.
 #define CHECK(condition) do { if (!(condition)) { \
@@ -77,11 +84,44 @@ static void Reset(int count = 2)
     std::memset(joy_rumble_count, 0, sizeof(joy_rumble_count));
 }
 
+// keyboard[SC_CTRL] and [SC_ALT] mean "either side", as the keyboard code keeps them.
+static void SyncSides()
+{
+    keyboard[SC_CTRL] = keyboard[SC_LEFT_CTRL] || keyboard[SC_RIGHT_CTRL];
+    keyboard[SC_ALT] = keyboard[SC_LEFT_ALT] || keyboard[SC_RIGHT_ALT];
+}
+
+// Stand-in game data: every item is this blob, both a short digital sound and
+// an 8x8 picture. Lets the real weapon and sound code run without GLB files.
+static void FakeAssets(bool on)
+{
+    static int32_t blob[4096];
+    ((int16_t *)blob)[0] = 3; ((int16_t *)blob)[1] = 11025;      // sound format, rate
+    blob[1] = 4000;                                              // sound length
+    blob[3] = blob[4] = 8;                                       // picture width, height
+    glb_test_blob = on ? (char *)blob : NULL;
+    if (on)
+    {
+        fx_device = SND_DIGITAL; dig_flag = 1; fx_channels = 4;
+        DSP_Init(fx_channels, 11025);
+        SND_Setup();
+        SHOTS_Init();
+        lastspot = tspots;                                       // no map: no ground to hit
+        first_enemy.prev = last_enemy.next = NULL;
+        first_enemy.next = &last_enemy; last_enemy.prev = &first_enemy;
+    }
+    else
+    {
+        fx_volume = 0;
+        SHOTS_Clear();
+    }
+}
+
 static void KeyboardAndMouse()
 {
     Reset();
     keyboard[SC_RIGHT] = keyboard[SC_A] = 1;
-    keyboard[SC_RIGHT_CTRL] = keyboard[SC_CTRL] = 1;
+    keyboard[SC_RIGHT_CTRL] = keyboard[SC_LEFT_CTRL] = 1; SyncSides();
     IPT_MovePlayerPlr(0); IPT_MovePlayerPlr(1);
     CHECK(players[0].x > 120 && players[1].x < 160);
     CHECK(players[0].buttons[0] && players[1].buttons[0]);
@@ -229,7 +269,7 @@ static void Shields()
     OBJS_GetLib(S_SUPER_SHIELD)->start_cnt = 50;
     OBJS_Add(S_SUPER_SHIELD);
     for (int i = 0; i < 97; i++) OBJS_Think();
-    CHECK(OBJS_GetAmt(S_SUPER_SHIELD) == 51); // one shared recharge, not two
+    CHECK(OBJS_GetAmt(S_SUPER_SHIELD) == 50); // the super-shield never recharges by itself
     std::puts("PASS living-player shield warnings and fair, capped, mission-only regeneration");
 }
 
@@ -273,7 +313,7 @@ static void ControllerRemoval()
     CHECK(SDL_JoystickDetachVirtual(DeviceIndex(instance[2])) == 0);
     SDL_PumpEvents(); IPT_CloJoy(0);
     CHECK(joy_num_pads == 0 && !IPT_JoyPadAttached(0) && !IPT_JoyPadAttached(1));
-    control = I_KEYBOARD; keyboard[SC_D] = keyboard[SC_CTRL] = 1;
+    control = I_KEYBOARD; keyboard[SC_D] = keyboard[SC_LEFT_CTRL] = 1; SyncSides();
     IPT_MovePlayerPlr(1);
     CHECK(players[1].x > 160 && players[1].buttons[0]);
     SDL_Quit();
@@ -340,12 +380,12 @@ static void HealthPickups()
     CHECK(players[1].energy == 50 && OBJS_GetAmt(S_SUPER_SHIELD) == 50);
     players[1].energy = 100;
     AddHealthPickup(); BONUS_Think();
-    CHECK(OBJS_GetAmt(S_SUPER_SHIELD) == 75 && first_bonus.next == &last_bonus);
+    CHECK(OBJS_GetAmt(S_SUPER_SHIELD) == 50 + (MAX_SHIELD / 4 >> 2) && first_bonus.next == &last_bonus);
     Reset(); players[1] = players[0]; players[0].alive = 0; players[0].energy = 0;
     players[1].energy = 90;
     AddHealthPickup(); BONUS_Think();
     CHECK(players[0].energy == 0 && players[1].energy == 100);
-    std::puts("PASS overlapping pickup fairness, full-health preservation, shield recharge and dead ships");
+    std::puts("PASS overlapping pickup fairness, full-health preservation, super-shield top-up and dead ships");
 }
 
 static void DamageEvents()
@@ -622,12 +662,12 @@ static void AltGrShadow()
         ipt_altgr_adds_lctrl = mode;
         // P1 presses Right Alt to cycle while Left Ctrl is down: on an AltGr layout
         // the Ctrl is Windows' shadow; otherwise it is P2's genuine fire chord.
-        Reset(); keyboard[SC_RIGHT_ALT] = keyboard[SC_CTRL] = 1;
+        Reset(); keyboard[SC_RIGHT_ALT] = keyboard[SC_LEFT_CTRL] = 1; SyncSides();
         IPT_MovePlayerPlr(0); IPT_MovePlayerPlr(1);
         CHECK(players[0].buttons[1]);                           // P1 cycles either way
         CHECK(players[1].buttons[0] == (altgr_layout ? 0 : 1)); // genuine chord keeps P2 firing
         // P2's own fire and cycle keys are unaffected when Right Alt is up.
-        Reset(); keyboard[SC_CTRL] = keyboard[SC_ALT] = 1;
+        Reset(); keyboard[SC_LEFT_CTRL] = keyboard[SC_LEFT_ALT] = 1; SyncSides();
         IPT_MovePlayerPlr(1);
         CHECK(players[1].buttons[0] && players[1].buttons[1]);
     }
@@ -707,7 +747,7 @@ static void SetPadState(SDL_GameController *pad)
 // machine and compiler: LAN co-op needs x86 PCs and ARM phones to compute
 // exactly the same game. Keyboard and mouse input only, so the result doesn't
 // depend on SDL's controller handling.
-static const uint32_t GOLDEN_DIGEST = 0x389081f5u;
+static const uint32_t GOLDEN_DIGEST = 0xde99817fu;
 
 static uint32_t RunDigestSimulation()
 {
@@ -721,7 +761,7 @@ static uint32_t RunDigestSimulation()
     unsigned seed = 2026;
     auto R = [&](int n) { seed = seed * 1103515245u + 12345u; return (int)((seed >> 16) % (unsigned)n); };
     const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_RIGHT_CTRL, SC_RIGHT_ALT, SC_ENTER,
-                         SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
+                         SC_W, SC_A, SC_S, SC_D, SC_LEFT_CTRL, SC_LEFT_ALT, SC_M, SC_SPACE };
     uint32_t digest = 0;
     for (int mission = 0; mission < 24; mission++)
     {
@@ -737,6 +777,7 @@ static uint32_t RunDigestSimulation()
         for (int t = 0; t < 300; t++)
         {
             for (int k : keys) keyboard[k] = R(3) == 0;
+            SyncSides();
             cur_mx = R(320); cur_my = R(200); mouseb1 = R(3) == 0; mouseb2 = R(9) == 0;
             for (int i = 0; i < num_players; i++) IPT_MovePlayerPlr(i);
             RAP_UsePlayerWeapons();
@@ -827,7 +868,7 @@ static void CoopSoak()
     CHECK(SDL_Init(SDL_INIT_GAMECONTROLLER) == 0);
     std::vector<SDL_JoystickID> pads;
     const int keys[] = { SC_UP, SC_DOWN, SC_LEFT, SC_RIGHT, SC_RIGHT_CTRL, SC_RIGHT_ALT, SC_ENTER,
-                         SC_W, SC_A, SC_S, SC_D, SC_CTRL, SC_ALT, SC_M, SC_SPACE };
+                         SC_W, SC_A, SC_S, SC_D, SC_LEFT_CTRL, SC_LEFT_ALT, SC_M, SC_SPACE };
     const int specials[] = { S_DUMB_MISSLE, S_MINI_GUN, S_MEGA_BOMB };
     int frames = 0, deaths = 0, rams = 0, eshots = 0, pickups = 0, plugs = 0, missions = 0;
     uint32_t digest = 0;     // every frame's state hash, folded together
@@ -873,6 +914,7 @@ static void CoopSoak()
                 if (IPT_JoyPadAttached(i)) SetPadState(ControllerHandles[i]);
             SDL_JoystickUpdate();
             for (int k : keys) keyboard[k] = Rand(3) == 0;
+            SyncSides();
             cur_mx = Rand(320); cur_my = Rand(200);
             mouseb1 = Rand(3) == 0; mouseb2 = Rand(8) == 0; mouseb3 = Rand(12) == 0;
 
@@ -982,6 +1024,155 @@ static void CoopSoak()
                 frames, missions, deaths, rams, eshots, pickups, plugs, digest);
 }
 
+// ---------------------------------------------------------------------------
+
+// Whether and how loud a sound plays depends on each PC's settings, so playing
+// one must not touch the random numbers that drive the game.
+static void SoundRandomness()
+{
+    Reset(2); FakeAssets(true);
+    for (int type = 0; type < FX_LAST_SND; type++)
+        for (int volume : { 0, 1, 127 })
+        {
+            fx_volume = volume;
+            wsrand(1234);
+            SND_Patch(type, 127);
+            SND_3DPatch(type, 100, 50);
+            CHECK(wRandSeed == 1234);
+        }
+    for (int near = 0; near < 2; near++)                         // and sounds really do start here
+    {
+        SND_StopPatches();
+        near ? SND_3DPatch(FX_HIT, 100, 50) : SND_Patch(FX_HIT, 127);
+        CHECK(SND_IsPatchPlaying(FX_HIT));
+    }
+    SND_StopPatches();
+    FakeAssets(false);
+    std::puts("PASS sounds leave the game's random numbers alone at any volume");
+}
+
+static int ShotsInList()
+{
+    int n = 0;
+    for (SHOTS *s = first_shots.next; s != &last_shots; s = s->next)
+    {
+        CHECK(s && s->next->prev == s);
+        CHECK(++n <= MAX_SHOTS);
+    }
+    return n;
+}
+
+// Two fully upgraded ships holding fire have more shots in the air than one ship
+// ever could; every one of them must stay in the list.
+static void ShotPool()
+{
+    int peak = 0;
+    for (int special : { S_DUMB_MISSLE, S_MISSLE_PODS, S_AIR_MISSLE, S_GRD_MISSLE, S_ENERGY_GRAB, S_PULSE_CANNON, S_FORWARD_LASER })
+    {
+        Reset(2); FakeAssets(true); ANIMS_Clear();
+        for (int t : { (int)S_FORWARD_GUNS, (int)S_PLASMA_GUNS, (int)S_MICRO_MISSLE, special }) OBJS_Add(t);
+        plr.sweapon = special;
+        for (int i = 0; i < 2; i++) { players[i].y = MAXPLAYERY; players[i].cy = MAXPLAYERY + 16; }
+        for (int t = 0; t < 200; t++)
+        {
+            int before = ShotsInList();
+            players[0].buttons[0] = players[1].buttons[0] = 1;
+            RAP_UsePlayerWeapons();
+            int now = ShotsInList();
+            CHECK(now >= before);                                // firing never loses shots
+            if (now > peak) peak = now;
+            SHOTS_Think();
+            ShotsInList();
+        }
+    }
+    CHECK(peak > 70);                                            // more than the old pool could hold
+
+    // Running out is refused cleanly, and a freed slot is usable again.
+    SHOTS_Clear();
+    for (int i = 0; i < MAX_SHOTS; i++) CHECK(SHOTS_Get());
+    CHECK(!SHOTS_Get() && ShotsInList() == MAX_SHOTS);
+    SHOTS_Remove(first_shots.next);
+    CHECK(ShotsInList() == MAX_SHOTS - 1 && SHOTS_Get() && !SHOTS_Get());
+    FakeAssets(false);
+    std::printf("PASS two upgraded ships holding fire keep every shot (%d at once), and a full pool refuses more\n", peak);
+}
+
+static void DetectorSale()
+{
+    Reset(1);
+    OBJS_Add(S_DETECT);
+    CHECK(OBJS_GetAmt(S_DETECT) == 1 && OBJS_Sell(S_DETECT) == 0);
+    CHECK(OBJS_GetAmt(S_DETECT) == 0 && OBJS_GetTotal(S_DETECT) == 0);
+    for (OBJ *o = first_objs.next; o != &last_objs; o = o->next)
+        CHECK(o->type != S_DETECT);                              // nothing left to come back from a save
+    plr.score = OBJS_GetCost(S_DETECT);
+    CHECK(OBJS_Buy(S_DETECT) == OBJ_GOTIT && OBJS_GetAmt(S_DETECT) == 1);
+    std::puts("PASS a sold damage detector is really gone and can be bought again");
+}
+
+static void Key(SDL_Scancode code, bool down)
+{
+    SDL_Event e = {};
+    e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+    e.key.keysym.scancode = code;
+    I_HandleKeyboardEvent(&e);
+}
+
+static void ModifierKeys()
+{
+    // One player: either Ctrl fires and either Alt cycles, also with Shift held.
+    for (SDL_Scancode ctrl : { SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL })
+        for (SDL_Scancode alt : { SDL_SCANCODE_LALT, SDL_SCANCODE_RALT })
+            for (int shift = 0; shift < 2; shift++)
+            {
+                Reset(1); KBD_Clear();
+                Key(SDL_SCANCODE_LSHIFT, shift);
+                Key(ctrl, true);
+                CHECK(KBD_LASTSCAN == SC_CTRL && lastascii == 0);
+                Key(alt, true);
+                CHECK(KBD_LASTSCAN == SC_ALT && lastascii == 0);
+                IPT_MovePlayerPlr(0);
+                CHECK(players[0].buttons[0] && players[0].buttons[1]);
+                Key(ctrl, false); Key(alt, false);
+                IPT_MovePlayerPlr(0);
+                CHECK(!players[0].buttons[0] && !players[0].buttons[1]);
+            }
+    // Releasing one side doesn't release the other.
+    Reset(1); KBD_Clear();
+    Key(SDL_SCANCODE_LCTRL, true); Key(SDL_SCANCODE_RCTRL, true); Key(SDL_SCANCODE_LCTRL, false);
+    CHECK(KBD_Key(SC_CTRL) && !KBD_Key(SC_LEFT_CTRL) && KBD_Key(SC_RIGHT_CTRL));
+
+    // Two players on one keyboard: each side belongs to one player.
+    for (int side = 0; side < 2; side++)
+    {
+        Reset(2); KBD_Clear();
+        Key(side ? SDL_SCANCODE_LCTRL : SDL_SCANCODE_RCTRL, true);
+        Key(side ? SDL_SCANCODE_LALT : SDL_SCANCODE_RALT, true);
+        IPT_MovePlayerPlr(0); IPT_MovePlayerPlr(1);
+        CHECK(players[side].buttons[0] && players[side].buttons[1]);
+        CHECK(!players[1 - side].buttons[0] && !players[1 - side].buttons[1]);
+    }
+    KBD_Clear();
+    std::puts("PASS either Ctrl and Alt work in single player; in local co-op each side belongs to one player");
+}
+
+// Android's Back button acts as Esc. The held keys are re-read from SDL after
+// every event, which must not lose it, even for a gesture's instant press.
+static void AndroidBack()
+{
+    KBD_Clear();
+    Key(SDL_SCANCODE_AC_BACK, true); KBD_PollFromSDL();
+    CHECK(KBD_Key(SC_ESC));
+    Key(SDL_SCANCODE_AC_BACK, false); KBD_PollFromSDL();
+    CHECK(KBD_Key(SC_ESC));                                      // still seen by the next frame
+    SDL_Delay(120); KBD_PollFromSDL();
+    CHECK(!KBD_Key(SC_ESC));                                     // and then let go
+    Key(SDL_SCANCODE_AC_BACK, true);
+    KBD_Clear(); KBD_PollFromSDL();
+    CHECK(!KBD_Key(SC_ESC));                                     // one press isn't handled twice
+    std::puts("PASS Android's Back button reaches the game as Esc");
+}
+
 #include "lan_tests.inc"
 
 int main()
@@ -990,11 +1181,12 @@ int main()
     ControllerRemoval(); LaserTargets(); HealthPickups(); DamageEvents(); MissionExit();
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
     CoopShieldHud(); AltGrShadow(); CoopSoak(); SimulationDigest();
+    SoundRandomness(); ShotPool(); DetectorSale(); ModifierKeys(); AndroidBack();
     RunLanTests();
 #ifdef _WIN32
-    std::puts("All 26 co-op and LAN regression groups passed");
+    std::puts("All 31 co-op and LAN regression groups passed");
 #else
-    std::puts("All 28 co-op and LAN regression groups passed");
+    std::puts("All 33 co-op and LAN regression groups passed");
 #endif
     return 0;
 }

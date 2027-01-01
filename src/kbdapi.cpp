@@ -11,6 +11,14 @@ int lastscan, lastascii;
 int keyboard[256];
 void (*kbdhook)(void);
 
+#if defined(__ANDROID__) || defined(RAPTOR_TESTING)
+/* Android's Back gesture sends press and release at once, so Back counts as
+ * held for a moment after the press; otherwise the game never sees it. */
+#define BACK_HOLD_MS 100
+static int back_down;
+static Uint32 back_down_at;
+#endif
+
 int ASCIINames[] = {
     0x00, 0x1B, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x30, 0x2D, 0x3D, 0x08, 0x09,
     0x71, 0x77, 0x65, 0x72, 0x74, 0x79, 0x75, 0x69, 0x6F, 0x70, 0x5B, 0x5D, 0x0D, 0x00, 0x61, 0x73,
@@ -150,7 +158,7 @@ I_HandleKeyboardEvent(
     SDL_Event *sdlevent
 )
 {
-    int key = 0;
+    int key = 0, side = 0;
     
     if (sdlevent->type != SDL_KEYDOWN && sdlevent->type != SDL_KEYUP)
         return;
@@ -159,10 +167,12 @@ I_HandleKeyboardEvent(
     {
     case SDL_SCANCODE_LCTRL:
         key = SC_CTRL;
+        side = SC_LEFT_CTRL;
         break;
 
     case SDL_SCANCODE_RCTRL:
-        key = SC_RIGHT_CTRL;
+        key = SC_CTRL;
+        side = SC_RIGHT_CTRL;
         break;
     
     case SDL_SCANCODE_LSHIFT:
@@ -175,17 +185,24 @@ I_HandleKeyboardEvent(
     
     case SDL_SCANCODE_LALT:
         key = SC_ALT;
+        side = SC_LEFT_ALT;
         break;
 
     case SDL_SCANCODE_RALT:
-        key = SC_RIGHT_ALT;
+        key = SC_ALT;
+        side = SC_RIGHT_ALT;
         break;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(RAPTOR_TESTING)
     case SDL_SCANCODE_AC_BACK:
-        key = 0x01;
+        key = SC_ESC;
+        if (sdlevent->type == SDL_KEYDOWN)
+        {
+            back_down = 1;
+            back_down_at = SDL_GetTicks();
+        }
         break;
-#endif //__ANDROID__
+#endif
 
     default:
         if (sdlevent->key.keysym.scancode >= 0 && sdlevent->key.keysym.scancode < 100)
@@ -200,6 +217,12 @@ I_HandleKeyboardEvent(
     {
         kbd_ack = 0;
         keyboard[key] = 0;
+        if (side)
+        {
+            keyboard[side] = 0;
+            keyboard[SC_CTRL] = keyboard[SC_LEFT_CTRL] || keyboard[SC_RIGHT_CTRL];
+            keyboard[SC_ALT] = keyboard[SC_LEFT_ALT] || keyboard[SC_RIGHT_ALT];
+        }
         if (key == SC_CAPS_LOCK)
             capslock = 0;
     }
@@ -208,7 +231,11 @@ I_HandleKeyboardEvent(
         kbd_ack = 1;
         lastscan = key;
         keyboard[key] = 1;
-        if (key && KBD_ISCAPS != 0)
+        if (side)
+            keyboard[side] = 1;
+        if (key >= 128)
+            lastascii = 0;      // no ASCII names for extended keys
+        else if (key && KBD_ISCAPS != 0)
             lastascii = ASCIINames[128 + key];
         else
             lastascii = ASCIINames[key];
@@ -227,6 +254,9 @@ KBD_Clear(
 {
     lastscan = SC_NONE;
     memset(keyboard, 0, sizeof(keyboard));
+#if defined(__ANDROID__) || defined(RAPTOR_TESTING)
+    back_down = 0;
+#endif
 }
 
 /***************************************************************************
@@ -247,17 +277,24 @@ KBD_PollFromSDL(
     memset(keyboard, 0, sizeof(keyboard));
 
     if (st[SDL_SCANCODE_LCTRL])
-        keyboard[SC_CTRL] = 1;
+        keyboard[SC_CTRL] = keyboard[SC_LEFT_CTRL] = 1;
     if (st[SDL_SCANCODE_RCTRL])
-        keyboard[SC_RIGHT_CTRL] = 1;
+        keyboard[SC_CTRL] = keyboard[SC_RIGHT_CTRL] = 1;
     if (st[SDL_SCANCODE_LSHIFT])
         keyboard[SC_LEFT_SHIFT] = 1;
     if (st[SDL_SCANCODE_RSHIFT])
         keyboard[SC_RIGHT_SHIFT] = 1;
     if (st[SDL_SCANCODE_LALT])
-        keyboard[SC_ALT] = 1;
+        keyboard[SC_ALT] = keyboard[SC_LEFT_ALT] = 1;
     if (st[SDL_SCANCODE_RALT])
-        keyboard[SC_RIGHT_ALT] = 1;
+        keyboard[SC_ALT] = keyboard[SC_RIGHT_ALT] = 1;
+
+#if defined(__ANDROID__) || defined(RAPTOR_TESTING)
+    if (back_down && SDL_GetTicks() - back_down_at >= BACK_HOLD_MS)
+        back_down = 0;
+    if (back_down || st[SDL_SCANCODE_AC_BACK])
+        keyboard[SC_ESC] = 1;
+#endif
 
     for (i = 0; i < 100; i++)
     {

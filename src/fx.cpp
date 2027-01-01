@@ -41,6 +41,19 @@ typedef struct
 }DFX;
 
 DFX fx_items[FX_LAST_SND];
+
+/* Random pitches must not draw from wrand(): that sequence drives the game
+ * itself, and whether a sound plays depends on this PC's volume and sound card. */
+static unsigned int pitch_seed = 1;
+
+static int
+SND_RandomPitch(
+    void
+)
+{
+    pitch_seed = pitch_seed * 1103515245u + 12345u;
+    return (int)((pitch_seed >> 16) % 40) - 20;
+}
 int fx_loaded;
 
 SDL_AudioDeviceID fx_dev;
@@ -857,8 +870,7 @@ SND_Patch(
         {
             if (curfld->rpflag)
             {
-                rnd = wrand() % 40;
-                rnd -= 20;
+                rnd = SND_RandomPitch();
             }
             
             patch = GLB_LockItem(curfld->item);
@@ -941,8 +953,7 @@ SND_3DPatch(
         {
             if (curfld->rpflag)
             {
-                rnd = wrand() % 40;
-                rnd -= 20;
+                rnd = SND_RandomPitch();
             }
             
             volume = (vol * fx_volume) / 127;

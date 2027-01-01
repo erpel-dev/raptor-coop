@@ -52,16 +52,9 @@ SHOTS_Clear(
     
     memset(shots, 0, sizeof(shots));
 
-    for (loop = 0; loop < MAX_SHOTS; loop++)
-    {
-        if (loop == 69) // FIXME
-        {
-            shots[loop].next = &first_shots;
-            continue;
-        }
-        
+    // The last one keeps next = NULL: SHOTS_Get returns NULL when all are in use.
+    for (loop = 0; loop < MAX_SHOTS - 1; loop++)
         shots[loop].next = &shots[loop + 1];
-    }
 }
 
 /*-------------------------------------------------------------------------*

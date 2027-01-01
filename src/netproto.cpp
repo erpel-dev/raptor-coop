@@ -103,6 +103,8 @@ NETP_Encode(
         for (i = 0; i < 4; i++) put32(&b, (uint32_t)s->diff[i]);
         put32(&b, (uint32_t)s->trainflag);
         put32(&b, (uint32_t)s->fintrain);
+        put32(&b, (uint32_t)s->play_diff);
+        put32(&b, (uint32_t)s->enemy_mask);
         put8(&b, s->nobjs);
         for (i = 0; i < s->nobjs; i++)
         {
@@ -195,6 +197,8 @@ NETP_Decode(
         for (i = 0; i < 4; i++) s->diff[i] = (int32_t)get32(&b);
         s->trainflag = (int32_t)get32(&b);
         s->fintrain = (int32_t)get32(&b);
+        s->play_diff = (int32_t)get32(&b);
+        s->enemy_mask = (int32_t)get32(&b);
         s->nobjs = (uint8_t)get8(&b);
         if (s->nobjs > NETP_MAX_OBJS || s->delay < 1 || s->delay > 6)  // LS_MAX_DELAY
             return 0;
