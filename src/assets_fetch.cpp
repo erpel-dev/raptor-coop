@@ -27,10 +27,14 @@
 static const char *kInfoPageUrl =
     "https://www.dosgamesarchive.com/download/raptor-call-of-the-shadows";
 static const char *kZipDownloadUrl =
-    "https://image.dosgamesarchive.com/games/rapt-box.zip";
-/* Alternate redirect used by the archive file.php?id=555 page. */
-static const char *kZipDownloadUrlAlt =
-    "https://www.dosgamesarchive.com/file.php?id=555";
+    "https://image.dosgamesarchive.com/games/raptor12.zip";
+
+/* The shareware 1.2 data files. Older versions don't work with this port, so
+ * nothing else is installed, whatever the download contains. */
+static const struct { const char *name, *lower; mz_uint64 size; mz_uint32 crc; } kShareware[2] = {
+    { "FILE0000.GLB", "file0000.glb", 575577, 0x6a5b5904u },
+    { "FILE0001.GLB", "file0001.glb", 4027556, 0x2d5af23fu },
+};
 
 static int
 file_exists_cwd_or_path(const char *upper, const char *lower)
@@ -115,12 +119,39 @@ download_url_to_file(const char *url, const char *dest)
 }
 
 static int
-extract_shareware_glbs(const char *zip_path, const char *dest_dir)
+extract_shareware_glb(mz_zip_archive *zip, int which, const char *out)
+{
+    static const char *dirs[2] = { "", "RAPTOR/" };
+    mz_zip_archive_file_stat stat;
+    char name[64];
+
+    for (int i = 0; i < 2; i++)
+    {
+        snprintf(name, sizeof(name), "%s%s", dirs[i], kShareware[which].name);
+        int index = mz_zip_reader_locate_file(zip, name, NULL, 0);
+        if (index < 0)
+            continue;
+        if (!mz_zip_reader_file_stat(zip, (mz_uint)index, &stat)
+            || stat.m_uncomp_size != kShareware[which].size || stat.m_crc32 != kShareware[which].crc)
+        {
+            printf("assets_fetch: %s is not the shareware 1.2 file\n", name);
+            return 0;
+        }
+        // Checks the contents against the CRC as well.
+        return mz_zip_reader_extract_to_file(zip, (mz_uint)index, out, 0);
+    }
+    printf("assets_fetch: %s not found in archive\n", kShareware[which].name);
+    return 0;
+}
+
+/* Installs the data files that are missing. Everything is extracted and checked
+ * under temporary names first, and files the user already has are never touched. */
+static int
+install_shareware_glbs(const char *zip_path, const char *dest_dir)
 {
     mz_zip_archive zip;
-    char out0[PATH_MAX];
-    char out1[PATH_MAX];
-    mz_bool ok;
+    char part[2][PATH_MAX], out[PATH_MAX];
+    int ok = 1, wanted[2], i;
 
     memset(&zip, 0, sizeof(zip));
     if (!mz_zip_reader_init_file(&zip, zip_path, 0))
@@ -129,42 +160,36 @@ extract_shareware_glbs(const char *zip_path, const char *dest_dir)
         return 0;
     }
 
-    build_path(out0, sizeof(out0), dest_dir, "FILE0000.GLB");
-    build_path(out1, sizeof(out1), dest_dir, "FILE0001.GLB");
-
-    ok = mz_zip_reader_extract_file_to_file(
-        &zip, "RAPTOR/FILE0000.GLB", out0, 0);
-    if (!ok)
+    for (i = 0; i < 2; i++)
     {
-        /* Some packs may use different casing / layout. */
-        ok = mz_zip_reader_extract_file_to_file(
-            &zip, "FILE0000.GLB", out0, 0);
+        wanted[i] = !file_exists_cwd_or_path(kShareware[i].name, kShareware[i].lower);
+        build_path(part[i], sizeof(part[i]), dest_dir, i ? "FILE0001.part" : "FILE0000.part");
+        if (ok && wanted[i])
+            ok = extract_shareware_glb(&zip, i, part[i]);
     }
-    if (!ok)
-    {
-        printf("assets_fetch: FILE0000.GLB not found in archive\n");
-        mz_zip_reader_end(&zip);
-        return 0;
-    }
-
-    ok = mz_zip_reader_extract_file_to_file(
-        &zip, "RAPTOR/FILE0001.GLB", out1, 0);
-    if (!ok)
-    {
-        ok = mz_zip_reader_extract_file_to_file(
-            &zip, "FILE0001.GLB", out1, 0);
-    }
-    if (!ok)
-    {
-        printf("assets_fetch: FILE0001.GLB not found in archive\n");
-        mz_zip_reader_end(&zip);
-        return 0;
-    }
-
     mz_zip_reader_end(&zip);
-    printf("assets_fetch: installed shareware data to %s\n", dest_dir);
-    return 1;
+
+    for (i = 0; i < 2; i++)
+    {
+        if (!wanted[i])
+            continue;
+        build_path(out, sizeof(out), dest_dir, kShareware[i].name);
+        if (ok)
+            ok = rename(part[i], out) == 0;
+        if (!ok)
+            remove(part[i]);
+    }
+    if (ok)
+        printf("assets_fetch: installed shareware data to %s\n", dest_dir);
+    return ok;
 }
+
+#ifdef RAPTOR_TESTING
+int RAP_TestInstallShareware(const char *zip_path, const char *dest_dir)
+{
+    return install_shareware_glbs(zip_path, dest_dir);
+}
+#endif
 
 static int
 prompt_missing_assets(int *button_id)
@@ -209,7 +234,7 @@ download_and_install(void)
     }
 
     snprintf(tmp_dir, sizeof(tmp_dir), "%s", dest_dir);
-    build_path(zip_path, sizeof(zip_path), tmp_dir, "rapt-box.zip");
+    build_path(zip_path, sizeof(zip_path), tmp_dir, "raptor12.zip.part");
 
     printf("assets_fetch: downloading shareware package...\n");
     printf("assets_fetch: %s\n", kZipDownloadUrl);
@@ -217,25 +242,24 @@ download_and_install(void)
 
     if (!download_url_to_file(kZipDownloadUrl, zip_path))
     {
-        printf("assets_fetch: primary URL failed, trying alternate...\n");
-        if (!download_url_to_file(kZipDownloadUrlAlt, zip_path))
-        {
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Raptor",
-                "Download failed.\n\n"
-                "Check your network connection, or open the download page "
-                "and install FILE0000.GLB / FILE0001.GLB manually.",
-                NULL);
-            return 0;
-        }
+        remove(zip_path);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Raptor",
+            "Download failed.\n\n"
+            "Check your network connection, or open the download page "
+            "and install FILE0000.GLB / FILE0001.GLB manually.",
+            NULL);
+        return 0;
     }
 
-    ok = extract_shareware_glbs(zip_path, dest_dir);
+    ok = install_shareware_glbs(zip_path, dest_dir);
     remove(zip_path);
 
     if (!ok)
     {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Raptor",
-            "Download succeeded but extracting the GLB files failed.",
+            "The download did not contain the shareware 1.2 data files.\n\n"
+            "Open the download page and install FILE0000.GLB / FILE0001.GLB "
+            "manually.",
             NULL);
         return 0;
     }

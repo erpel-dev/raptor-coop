@@ -154,7 +154,8 @@ The same settings live in `SETUP.INI` under `[Setup]` as `LanMode` (0 off, 1 hos
 overrides only its own setting, so `-name Alice` keeps a saved `LanMode`.
 
 - **Joining:** the host plays as usual. At each mission start it shows *Waiting for
-  player 2* with the address to join; Esc plays that mission alone. The guest goes
+  player 2* with the address to join; Esc plays that mission alone, with one ship
+  even if local co-op is on. The guest goes
   straight to a connecting screen and joins at the host's next mission start, then
   waits there between missions. If a host refuses, the guest sees why and keeps
   trying; when searching the LAN, another host can still accept it.

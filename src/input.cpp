@@ -751,7 +751,7 @@ IPT_MovePlayerPlr(
         return;
 
     pl = &players[pidx];
-    if (!pl->alive || pl->energy <= 0)
+    if (!RAP_PlayerFlies(pidx))
         return;
 
     RAP_SyncPlayerGlobalsFrom(pidx);

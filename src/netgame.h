@@ -40,6 +40,7 @@ void NETG_MissionBegin(void);           // after RAP_InitPlayers(2)
 /* Replaces local input; sample = 0 sends a frame without input (Android
  * resize frames). 1 = end the mission. */
 int NETG_FrameInput(int sample);
+void NETG_PollKeys(void);                // every frame: pause and abort keys
 void NETG_QueueEvent(int event, int arg);
 int NETG_FrameEnd(void);                // after the frame's logic; 1 = end the mission
 /* After the last frame. completed = the mission ran to its end: both PCs then

@@ -27,6 +27,7 @@ void NETG_TestSettings(int *mode, char *address, int *port, int *delay, char *na
 void NETG_TestResetSettings(void);
 void NETG_TestVersion(char *out);
 void NETG_TestGuest(const NET_ADDR *target);
+void NETG_TestTakeEvent(int *event, int *arg);
 int NETG_TestGuestMsg(const NETP_MSG *m, const NET_ADDR *from, int *refusal_shown);
 extern int wRandSeed;
 
@@ -400,6 +401,18 @@ static void StartRoundTrip()
         bad = wire.u.start; bad.play_diff = level;
         CHECK(!NETG_TestApplyStart(&bad));
     }
+    bad = wire.u.start; bad.cur_game = 3;                    // there are three sectors
+    CHECK(!NETG_TestApplyStart(&bad));
+    bad = wire.u.start; bad.diff[2] = 9;
+    CHECK(!NETG_TestApplyStart(&bad));
+    for (int num : { -1, 2000000000 })
+    {
+        bad = wire.u.start; bad.objs[0].num = num;
+        CHECK(!NETG_TestApplyStart(&bad));
+    }
+    bad = wire.u.start; bad.nobjs = MAX_OBJS + 1;            // fits the packet but not the ship
+    CHECK(!NETG_TestApplyStart(&bad));
+    CHECK(OBJS_GetAmt(S_MINI_GUN) > 0 && plr.score == 123456); // still nothing touched
     bad = wire.u.start; bad.enemy_mask = EB_NOT_USED | EB_EASY_LEVEL;
     CHECK(!NETG_TestApplyStart(&bad));
 
@@ -1140,6 +1153,72 @@ static void LanStartReconfirm()
     std::puts("PASS a guest already in the mission confirms the host's resent mission start");
 }
 
+// Holding a key must not stop a PC from answering the other one: every press is
+// noticed once, at once, without waiting for the release.
+static void LanHeldKeys()
+{
+    NET_SOCKET s = NET_Open(0);
+    NET_ADDR nowhere = { 0x7F000001u, 9 };
+    char *saved_pal = palette, *saved_screen = displayscreen;
+    struct { int key, second, event_arg; } keys[] = {
+        { SC_P, SC_NONE, 0 }, { SC_ESC, SC_NONE, 1 }, { SC_X, SC_ALT, 1 }, { SC_P, SC_ESC, 1 } };   // the abort prompt outranks a pause
+
+    for (auto &k : keys)
+    {
+        Reset(2); SetupHudScreen();
+        NETG_TestAttach(s, &nowhere, 1, 1, NETG_HOST);
+        NETG_MissionBegin();
+        int event, arg;
+        NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
+        CHECK(event == NE_NONE);
+        for (int press = 0; press < 2; press++)
+        {
+            keyboard[k.key] = 1;
+            if (k.second) keyboard[k.second] = 1;
+            for (int frame = 0; frame < 50; frame++)
+            {
+                NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
+                CHECK(event == (frame == 0 ? NE_PAUSE : NE_NONE) && (frame || arg == k.event_arg));
+                CHECK(keyboard[k.key]);
+            }
+            keyboard[k.key] = 0;
+            if (k.second) keyboard[k.second] = 0;
+            NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
+            CHECK(event == NE_NONE);
+        }
+        // A key that is already down when the mission starts doesn't count.
+        keyboard[k.key] = 1; if (k.second) keyboard[k.second] = 1;
+        NETG_MissionBegin(); NETG_PollKeys(); NETG_TestTakeEvent(&event, &arg);
+        CHECK(event == NE_NONE);
+        NETG_TestDetach();
+    }
+    NET_Close(s); KBD_Clear();
+    palette = saved_pal; displayscreen = saved_screen;
+    std::puts("PASS held pause and abort keys count once and never stop a LAN game");
+}
+
+#ifndef _WIN32
+// With several copies of a data file around, the join check must read the one
+// that the game runs on.
+static void LanDataFiles()
+{
+    char old_dir[1024], dir[] = "/tmp/raptor_test_XXXXXX";
+    CHECK(getcwd(old_dir, sizeof(old_dir)) && mkdtemp(dir) && chdir(dir) == 0);
+    WriteFile("FILE0001.GLB", "upper"); WriteFile("file0001.glb", "lower");
+    if (FileHas("FILE0001.GLB", "upper"))                         // not on a case-blind disk
+    {
+        uint32_t crc = NETG_TestDataCrc();
+        WriteFile("FILE0001.GLB", "other");                       // the game prefers the lowercase file
+        CHECK(NETG_TestDataCrc() == crc);
+        WriteFile("file0001.glb", "other");
+        CHECK(NETG_TestDataCrc() != crc);
+    }
+    unlink("FILE0001.GLB"); unlink("file0001.glb");
+    CHECK(chdir(old_dir) == 0 && rmdir(dir) == 0);
+    std::puts("PASS the join check reads the same data files as the game");
+}
+#endif
+
 // A refusal is shown but never ends the guest's search, and only hosts it has
 // asked have a say.
 static void LanGuestRefusal()
@@ -1257,7 +1336,9 @@ static void RunLanTests()
     MissionStateReset();
     LanStartReconfirm();
     LanGuestRefusal();
+    LanHeldKeys();
 #ifndef _WIN32
+    LanDataFiles();
     LanTwoProcess();
     LanHostHandshake();
     LanVanishedGuest(true); LanVanishedGuest(false);         // need the handshake's data checksum

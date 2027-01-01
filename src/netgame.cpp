@@ -12,6 +12,7 @@
 #include "kbdapi.h"
 #include "joyapi.h"
 #include "imsapi.h"
+#include "ptrapi.h"
 #include "gfxapi.h"
 #include "glbapi.h"
 #include "fileids.h"
@@ -250,24 +251,23 @@ crc32_update(
 
 static FILE *
 open_glb(
-    const char *upper,
-    const char *lower
+    int num
 )
 {
-    char path[1024];
-    FILE *f = fopen(upper, "rb");
-    if (!f) f = fopen(lower, "rb");
-    if (!f)
-    {
-        snprintf(path, sizeof(path), "%s%s", RAP_GetPath(), upper);
-        f = fopen(path, "rb");
-    }
-    if (!f)
-    {
-        snprintf(path, sizeof(path), "%s%s", RAP_GetPath(), lower);
-        f = fopen(path, "rb");
-    }
-    return f;
+    // The same places in the same order as GLB_OpenFile: with several copies
+    // around, this must read the one the game runs on.
+    static const char *names[2] = { "file%04d.glb", "FILE%04d.GLB" };
+    char name[32], path[1024];
+    for (int external = 0; external < 2; external++)
+        for (int i = 0; i < 2; i++)
+        {
+            snprintf(name, sizeof(name), names[i], num);
+            snprintf(path, sizeof(path), "%s%s", external ? RAP_GetPath() : "", name);
+            FILE *f = fopen(path, "rb");
+            if (f)
+                return f;
+        }
+    return NULL;
 }
 
 static uint32_t
@@ -275,16 +275,12 @@ game_data_crc(
     void
 )
 {
-    static const char *names[5][2] = {
-        { "FILE0000.GLB", "file0000.glb" }, { "FILE0001.GLB", "file0001.glb" },
-        { "FILE0002.GLB", "file0002.glb" }, { "FILE0003.GLB", "file0003.glb" },
-        { "FILE0004.GLB", "file0004.glb" } };
     static uint8_t chunk[65536];
     uint32_t crc = 0;
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 6; i++)          // as many as GLB_InitSystem looks for
     {
-        FILE *f = open_glb(names[i][0], names[i][1]);
+        FILE *f = open_glb(i);
         uint8_t present = f ? 1 : 0;
         crc = crc32_update(crc, &present, 1);
         if (!f)
@@ -498,12 +494,47 @@ show_banner(
     GFX_DisplayUpdate();
 }
 
+/* Keys are read without waiting for their release: the other PC depends on this
+ * one to keep answering. Each press counts once, however long it lasts. */
+static int esc_held, abort_held, pause_held;
+
+static int esc_down(void) { return KBD_Key(SC_ESC) || JOY_GetButton(JOYBACK); }
+static int abort_down(void) { return esc_down() || (KBD_Key(SC_X) && KBD_Key(SC_ALT)); }
+static int pause_down(void) { return KBD_Key(SC_P) || JOY_GetButton(JOYSTART); }
+
 static int
-esc_pressed(
+newly_down(
+    int *held,
+    int down
+)
+{
+    int pressed = down && !*held;
+    *held = down;
+    return pressed;
+}
+
+static int esc_pressed(void) { return newly_down(&esc_held, esc_down()); }
+
+/* Keys that are down now don't count until they are pressed again. */
+static void
+ignore_held_keys(
     void
 )
 {
-    return KBD_IsKey(SC_ESC) || JOY_IsKey(JOYBACK);
+    esc_held = esc_down();
+    abort_held = abort_down();
+    pause_held = pause_down();
+}
+
+static int
+any_key_down(
+    void
+)
+{
+    for (int i = 0; i < 256; i++)
+        if (KBD_Key(i))
+            return 1;
+    return JOY_GetInput() || mouseb1 || mouseb2 || mouseb3;
 }
 
 static void
@@ -512,11 +543,12 @@ wait_key_release(
 )
 {
     uint32_t t = now_ms();
-    while (IMS_IsAck() && now_ms() - t < 3000)
+    while ((IMS_IsAck() || any_key_down()) && now_ms() - t < 3000)
     {
         I_GetEvent();
         SDL_Delay(5);
     }
+    ignore_held_keys();
     KBD_Clear();
 }
 
@@ -599,13 +631,17 @@ apply_start(
 {
     OBJ inobj;
 
-    if (s->cur_game < 0 || s->cur_game > 3)
+    if (s->cur_game < 0 || s->cur_game > 2 || s->nobjs > MAX_OBJS)
         return 0;
     for (int i = 0; i < 3; i++)
         if (s->game_wave[i] < 0 || s->game_wave[i] > 8)
             return 0;
     for (int i = 0; i < s->nobjs; i++)
-        if (s->objs[i].type >= S_LAST_OBJECT)
+        if (s->objs[i].type >= S_LAST_OBJECT || s->objs[i].num < 0
+            || s->objs[i].num > OBJS_GetLib(s->objs[i].type)->max_cnt)
+            return 0;
+    for (int i = 0; i < 4; i++)
+        if (s->diff[i] < DIFF_0 || s->diff[i] > DIFF_3)
             return 0;
     if (s->sweapon < -1 || s->sweapon >= S_LAST_OBJECT)
         return 0;
@@ -940,7 +976,10 @@ NETG_GuestMain(
                     continue;
                 }
                 if (!apply_start(&m.u.start))
+                {
+                    snprintf(result, sizeof(result), "THE HOST SENT A MISSION THAT CAN'T BE PLAYED");
                     continue;
+                }
                 ack.u.start_ack.mission = mission_id;
                 for (int i = 0; i < 3; i++)
                     send_msg(&peer, &ack);
@@ -1048,7 +1087,22 @@ NETG_MissionBegin(
     last_pause_frame = 0;
     last_pause_final = -1;
     peer_left_mission = 0;
+    ignore_held_keys();
     marker_color = palette ? GFX_Remap(palette, 63, 63, 63) : 255;
+}
+
+/* Pause and abort requests go out with this PC's input, so that both PCs act on
+ * them on the same frame. */
+void
+NETG_PollKeys(
+    void
+)
+{
+    esc_held = esc_down();                   // not a reason to leave if the game stalls now
+    if (newly_down(&abort_held, abort_down()))
+        NETG_QueueEvent(NE_PAUSE, 1);        // "abort mission?"; outranks a pause
+    if (newly_down(&pause_held, pause_down()))
+        NETG_QueueEvent(NE_PAUSE, 0);
 }
 
 void
@@ -1302,7 +1356,12 @@ pause_loop(
             key = netg_test_pause_input();
         else
 #endif
-            key = esc_pressed() ? 2 : IMS_IsAck() ? 1 : 0;
+        {
+            I_GetEvent();
+            key = esc_down() ? 2 : IMS_IsAck() ? 1 : 0;
+            if (!armed && any_key_down())
+                key = 1;           // a held key reports only now and then
+        }
         if (!armed)
             armed = key == 0;      // the key that paused must be released first
         else if (state == NP_PAUSED && key)
@@ -1372,6 +1431,7 @@ NETG_FrameInput(
         if (now_ms() - start > STALL_BANNER_MS)
         {
             show_banner("WAITING FOR THE OTHER PLAYER - " KEY_ESC " = LEAVE");
+            I_GetEvent();
             if (esc_pressed())
                 return fail(NR_QUIT);
         }
@@ -1448,6 +1508,7 @@ final_check(
         if (now_ms() - start > STALL_BANNER_MS)
         {
             show_banner("WAITING FOR THE OTHER PLAYER - " KEY_ESC " = LEAVE");
+            I_GetEvent();
             if (esc_pressed())
             {
                 for (int i = 0; i < 5; i++)
@@ -1500,6 +1561,12 @@ NETG_MissionEnd(
 
 #ifdef RAPTOR_TESTING
 void NETG_TestVersion(char *out) { net_version(out); }
+
+void NETG_TestTakeEvent(int *event, int *arg)
+{
+    *event = queued_event; *arg = queued_arg;
+    queued_event = NE_NONE; queued_arg = 0;
+}
 
 /* A guest asking one host (target) or any (NULL), and the answers it gets. */
 void NETG_TestGuest(const NET_ADDR *target)

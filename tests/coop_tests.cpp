@@ -25,6 +25,11 @@
 #include "tile.h"
 #include "fx.h"
 #include "dspapi.h"
+#include "netgame.h"
+#include "miniz.h"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 extern int control_pause, k_Up, k_Down, k_Left, k_Right;
 extern int k_Fire, k_FireSp, k_ChangeSp, k_Mega, m_lookup[3];
@@ -37,6 +42,7 @@ SHOTS *SHOTS_Remove(SHOTS *sh);
 extern int fx_device, fx_channels, wRandSeed, lastascii;
 extern TILESPOT *lastspot, tspots[];
 void I_HandleKeyboardEvent(SDL_Event *sdlevent);
+int RAP_TestInstallShareware(const char *zip_path, const char *dest_dir);
 
 // Assertions must remain enabled in Release/RelWithDebInfo builds.
 #define CHECK(condition) do { if (!(condition)) { \
@@ -1173,6 +1179,117 @@ static void AndroidBack()
     std::puts("PASS Android's Back button reaches the game as Esc");
 }
 
+static void ShipDeaths()
+{
+    // One player: the ship burns, still steerable, and only then blows up.
+    Reset(1); ANIMS_Clear();
+    players[0].energy = 0;
+    RAP_PlayerDeaths();
+    CHECK(startendwave == END_DURATION && RAP_PlayerFlies(0) && RAP_LivingPlayerCount() == 0);
+    keyboard[SC_RIGHT] = 1;
+    int burning = 0, x = players[0].x;
+    while (startendwave > 0)
+    {
+        startendwave--;
+        IPT_MovePlayerPlr(0);
+        RAP_PlayerDeaths();
+        burning += RAP_PlayerFlies(0);
+        CHECK(RAP_PlayerFlies(0) == (startendwave > END_EXPLODE));
+    }
+    CHECK(burning == END_DURATION - END_EXPLODE - 1 && players[0].x > x);
+    x = players[0].x;
+    IPT_MovePlayerPlr(0);
+    CHECK(players[0].x == x);                                    // a wreck doesn't move
+
+    // Co-op: a wreck is gone at once, and the mission goes on for the other ship.
+    Reset(2); ANIMS_Clear();
+    players[1].energy = 0;
+    RAP_PlayerDeaths();
+    CHECK(!RAP_PlayerFlies(1) && RAP_PlayerFlies(0) && startendwave == -1);
+    players[0].energy = 0;
+    RAP_PlayerDeaths();
+    CHECK(!RAP_PlayerFlies(0) && startendwave == END_DURATION);
+    ANIMS_Clear();
+    std::puts("PASS a single ship burns before it blows up; in co-op a wreck makes way at once");
+}
+
+static void MissionShips()
+{
+    Reset(1);
+    for (int coop = 0; coop < 2; coop++)
+    {
+        coop_enabled = coop;
+        netg_mode = NETG_OFF;
+        CHECK(RAP_MissionPlayers() == 1 + coop);
+        netg_mode = NETG_HOST;                                   // no guest in this mission
+        CHECK(RAP_MissionPlayers() == 1);
+    }
+    netg_mode = NETG_OFF; coop_enabled = 1; demo_mode = DEMO_PLAYBACK;
+    CHECK(RAP_MissionPlayers() == 1);
+    demo_mode = DEMO_OFF; coop_enabled = 0;
+    std::puts("PASS a LAN host playing a mission alone flies one ship, whatever the co-op setting");
+}
+
+static void ShieldCheat()
+{
+    Reset(1); players[0].energy = 5; plr.score = 1000;
+    RAP_BackspaceCheat();
+    CHECK(players[0].energy == 80 && OBJS_GetAmt(S_ENERGY) == 80 && OBJS_GetAmt(S_DEATH_RAY) == 1 && plr.score == 0);
+    RAP_BackspaceCheat();
+    CHECK(players[0].energy == MAX_SHIELD);
+    Reset(2); players[0].energy = 5; players[1].alive = 0; players[1].energy = 0;
+    RAP_BackspaceCheat();
+    CHECK(players[0].energy == 80 && players[1].energy == 0);    // no resurrection
+    std::puts("PASS the Backspace cheat refills the shield of every ship still flying");
+}
+
+#ifndef _WIN32
+static void WriteFile(const char *name, const char *text)
+{
+    FILE *f = std::fopen(name, "wb");
+    CHECK(f && std::fputs(text, f) >= 0);
+    std::fclose(f);
+}
+
+static bool FileHas(const char *name, const char *text)
+{
+    char got[64] = "";
+    FILE *f = std::fopen(name, "rb");
+    if (!f) return false;
+    size_t n = std::fread(got, 1, sizeof(got) - 1, f);
+    std::fclose(f);
+    return n == std::strlen(text) && !std::memcmp(got, text, n);
+}
+
+// A download that isn't the shareware 1.2 package installs nothing and leaves
+// the user's files alone.
+static void SharewareInstall()
+{
+    char old_dir[1024], dir[] = "/tmp/raptor_test_XXXXXX";
+    CHECK(getcwd(old_dir, sizeof(old_dir)) && mkdtemp(dir) && chdir(dir) == 0);
+
+    mz_zip_archive zip;
+    std::memset(&zip, 0, sizeof(zip));
+    CHECK(mz_zip_writer_init_file(&zip, "wrong.zip", 0));
+    CHECK(mz_zip_writer_add_mem(&zip, "FILE0000.GLB", "other", 5, MZ_BEST_SPEED));
+    CHECK(mz_zip_writer_add_mem(&zip, "FILE0001.GLB", "other", 5, MZ_BEST_SPEED));
+    CHECK(mz_zip_writer_finalize_archive(&zip) && mz_zip_writer_end(&zip));
+    WriteFile("empty.zip", "");
+
+    for (const char *download : { "wrong.zip", "empty.zip", "missing.zip" })
+    {
+        WriteFile("file0000.glb", "mine");
+        CHECK(!RAP_TestInstallShareware(download, "./"));
+        CHECK(FileHas("file0000.glb", "mine"));
+        for (const char *left : { "FILE0000.GLB", "FILE0001.GLB", "FILE0000.part", "FILE0001.part" })
+            CHECK(access(left, 0) != 0);
+    }
+    for (const char *name : { "wrong.zip", "empty.zip", "file0000.glb" }) CHECK(unlink(name) == 0);
+    CHECK(chdir(old_dir) == 0 && rmdir(dir) == 0);
+    std::puts("PASS a wrong or broken shareware download installs nothing and keeps the user's files");
+}
+#endif
+
 #include "lan_tests.inc"
 
 int main()
@@ -1182,11 +1299,15 @@ int main()
     FullScreenShortcut(); PadSpeedAndRumble(); EnemyRams(); DeadOwnerEffects();
     CoopShieldHud(); AltGrShadow(); CoopSoak(); SimulationDigest();
     SoundRandomness(); ShotPool(); DetectorSale(); ModifierKeys(); AndroidBack();
+    ShipDeaths(); MissionShips(); ShieldCheat();
+#ifndef _WIN32
+    SharewareInstall();
+#endif
     RunLanTests();
 #ifdef _WIN32
-    std::puts("All 32 co-op and LAN regression groups passed");
+    std::puts("All 36 co-op and LAN regression groups passed");
 #else
-    std::puts("All 35 co-op and LAN regression groups passed");
+    std::puts("All 41 co-op and LAN regression groups passed");
 #endif
     return 0;
 }

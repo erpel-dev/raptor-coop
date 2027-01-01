@@ -579,6 +579,82 @@ RAP_DisplayCoopShields(
 }
 
 /***************************************************************************
+RAP_PlayerDeaths() - Ships that have run out of energy. A single ship burns for
+a while before it blows up; in co-op a wreck makes way for the other at once.
+ ***************************************************************************/
+void
+RAP_PlayerDeaths(
+    void
+)
+{
+    int loop, x, y;
+
+    if (godmode)
+        return;
+
+    for (int pi = 0; pi < num_players; pi++)
+    {
+        Player *pl = &players[pi];
+        if (!pl->alive || pl->energy > 0)
+            continue;
+
+        ANIMS_StartAnim(A_MED_AIR_EXPLO, pl->x + (wrand()%32), pl->y + (wrand()%32));
+        ANIMS_StartAnim(A_SMALL_AIR_EXPLO, pl->x + (wrand()%32), pl->y + (wrand()%32));
+
+        if (num_players > 1)
+        {
+            pl->draw = 0;
+            pl->alive = 0;
+            SND_Patch(FX_AIREXPLO, 127);
+            SND_Patch(FX_AIREXPLO2, 127);
+            ANIMS_StartAnim(A_LARGE_AIR_EXPLO, pl->cx, pl->cy);
+            continue;
+        }
+
+        if (startendwave > END_EXPLODE)
+        {
+            if ((wrand()%2) == 0)
+                SND_Patch(FX_AIREXPLO, 30);
+            else
+                SND_Patch(FX_AIREXPLO, 225);
+        }
+
+        if (startendwave == END_EXPLODE)
+        {
+            pl->draw = 0;
+            SND_Patch(FX_AIREXPLO, 127);
+            SND_Patch(FX_AIREXPLO2, 127);
+            ANIMS_StartAnim(A_LARGE_AIR_EXPLO, pl->cx, pl->cy);
+
+            for (loop = 0; loop < (PLAYERWIDTH * PLAYERHEIGHT) / 2; loop++)
+            {
+                x = pl->x - (PLAYERWIDTH / 2) + (wrand() % 32) * 2;
+                y = pl->y - (PLAYERWIDTH / 2) + (wrand() % 32) * 2;
+
+                if (loop & 1)
+                    ANIMS_StartAnim(A_LARGE_AIR_EXPLO, x, y);
+                else
+                    ANIMS_StartAAnim(A_MED_AIR_EXPLO2, x, y);
+            }
+        }
+    }
+
+    if (RAP_LivingPlayerCount() <= 0)
+    {
+        if (startendwave == -1)
+            startendwave = END_DURATION;
+
+        if (startendwave == END_EXPLODE)
+        {
+            draw_player = 0;
+            if (num_players > 1)
+                SND_Patch(FX_AIREXPLO, 127);
+            SND_Patch(FX_AIREXPLO2, 127);
+        }
+    }
+}
+
+/***************************************************************************
 RAP_DisplayStats() - 
  ***************************************************************************/
 void 
@@ -615,43 +691,7 @@ RAP_DisplayStats(
         }
     }
 
-    /* Per-player death / explosion when energy depleted. */
-    {
-        int pi;
-        for (pi = 0; pi < num_players; pi++)
-        {
-            Player *pl = &players[pi];
-            if (!pl->alive)
-                continue;
-            if (pl->energy > 0 || godmode)
-                continue;
-
-            ANIMS_StartAnim(A_MED_AIR_EXPLO, pl->x + (wrand()%32), pl->y + (wrand()%32));
-            ANIMS_StartAnim(A_SMALL_AIR_EXPLO, pl->x + (wrand()%32), pl->y + (wrand()%32));
-
-            if (!pl->draw)
-                continue;
-
-            pl->draw = 0;
-            pl->alive = 0;
-            SND_Patch(FX_AIREXPLO, 127);
-            SND_Patch(FX_AIREXPLO2, 127);
-            ANIMS_StartAnim(A_LARGE_AIR_EXPLO, pl->cx, pl->cy);
-        }
-    }
-
-    if (RAP_LivingPlayerCount() <= 0 && !godmode)
-    {
-        if (startendwave == -1)
-            startendwave = END_DURATION;
-
-        if (startendwave == END_EXPLODE)
-        {
-            draw_player = 0;
-            SND_Patch(FX_AIREXPLO, 127);
-            SND_Patch(FX_AIREXPLO2, 127);
-        }
-    }
+    RAP_PlayerDeaths();
 
     if (startendwave == END_FLYOFF && RAP_LivingPlayerCount() > 0)
     {
@@ -669,7 +709,7 @@ RAP_DisplayStats(
         damage = 2;
     }
 
-    if (shield <= SHIELD_LOW && RAP_LivingPlayerCount() > 0 && !godmode)
+    if (shield <= SHIELD_LOW && (RAP_LivingPlayerCount() > 0 || num_players == 1) && !godmode)
     {
         if (!(gl_cnt % 8))
         {
@@ -939,13 +979,8 @@ Do_Game(
     RAP_GetShipPic();
 
     {
-        int np = 1;
         // Co-op takes priority over recording; recording is disabled below.
-        if (coop_enabled && demo_mode != DEMO_PLAYBACK)
-            np = 2;
-        if (NETG_Active())
-            np = 2;      // LAN co-op: P1 = host, P2 = guest
-        RAP_InitPlayers(np);
+        RAP_InitPlayers(RAP_MissionPlayers());
         NETG_MissionBegin();
     }
     
@@ -1018,7 +1053,11 @@ Do_Game(
         }
         
         RAP_SyncPlayerGlobalsFrom(RAP_FirstLivingPlayer());
-        if (KBD_IsKey(SC_F1) && !NETG_Active())  // help would stall the other PC
+        // KBD_IsKey and JOY_IsKey wait for the key's release, which would stall the
+        // other PC, so a LAN mission never calls them.
+        if (NETG_Active())
+            NETG_PollKeys();
+        else if (KBD_IsKey(SC_F1))
         {
             SWD_SetClearFlag(0);
             IPT_End();
@@ -1039,9 +1078,7 @@ Do_Game(
             b3_flag = 0;
         }
         
-        if (NETG_Active() && (KBD_IsKey(SC_P) || JOY_IsKey(JOYSTART)))
-            NETG_QueueEvent(NE_PAUSE, 0);   // both PCs pause on the same frame
-        else if (KBD_IsKey(SC_P) || JOY_IsKey(JOYSTART))
+        if (!NETG_Active() && (KBD_IsKey(SC_P) || JOY_IsKey(JOYSTART)))
         {
             while (IMS_IsAck())
             {
@@ -1065,7 +1102,7 @@ Do_Game(
             b3_flag = 0;
         }
         
-        if (KBD_IsKey(SC_F8) && godmode && !NETG_Active())
+        if (!NETG_Active() && KBD_IsKey(SC_F8) && godmode)
         {
             while (IMS_IsAck())
             {
@@ -1137,7 +1174,7 @@ Do_Game(
         for (pi = 0; pi < num_players; pi++)
         {
             Player *pl = &players[pi];
-            if (pl->draw && pl->alive && pl->energy > 0)
+            if (pl->draw && RAP_PlayerFlies(pi))
                 SHADOW_Add(curship[pl->pic + pl->flash], pl->x, pl->y);
         }
         
@@ -1155,7 +1192,7 @@ Do_Game(
         for (pi = 0; pi < num_players; pi++)
         {
             Player *pl = &players[pi];
-            if (!(pl->draw && pl->alive && pl->energy > 0))
+            if (!pl->draw || !RAP_PlayerFlies(pi))
                 continue;
             FLAME_Down(pl->cx - o_engine[pl->pic] - 3, pl->cy + 15, 4, gl_cnt % 2);
             FLAME_Down(pl->cx + o_engine[pl->pic] - 2, pl->cy + 15, 4, gl_cnt % 2);
@@ -1234,13 +1271,7 @@ Do_Game(
         }
         
         if (reg_flag && KBD_Key(SC_BACKSPACE) && !NETG_Active())
-        {
-            OBJS_Add(S_DEATH_RAY);
-            OBJS_Add(S_ENERGY);
-            OBJS_Add(S_ENERGY);
-            OBJS_Add(S_ENERGY);
-            plr.score = 0;
-        }
+            RAP_BackspaceCheat();
         
         if (init_flag)
         {
@@ -1248,9 +1279,7 @@ Do_Game(
             GFX_FadeIn(gpal, 64);
         }
         
-        if (NETG_Active() && ((KBD_Key(SC_X) && KBD_Key(SC_ALT)) || KBD_IsKey(SC_ESC) || JOY_IsKey(JOYBACK)))
-            NETG_QueueEvent(NE_PAUSE, 1);   // "abort mission?" on both PCs
-        else if (KBD_Key(SC_X) && KBD_Key(SC_ALT))
+        if (!NETG_Active() && KBD_Key(SC_X) && KBD_Key(SC_ALT))
         {
             RAP_ClearSides();
             SWD_SetClearFlag(0);
@@ -1271,7 +1300,7 @@ Do_Game(
             b3_flag = 0;
         }
         
-        if (KBD_IsKey(SC_ESC) || JOY_IsKey(JOYBACK))
+        if (!NETG_Active() && (KBD_IsKey(SC_ESC) || JOY_IsKey(JOYBACK)))
         {
             if (godmode)
                 end_wave = 1;
